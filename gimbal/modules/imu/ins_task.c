@@ -18,6 +18,7 @@
 #include "tim.h"
 #include "user_lib.h"
 #include "general_def.h"
+#include "ext_imu.h"
 #include "master_process.h"
 
 static INS_t INS;
@@ -89,6 +90,8 @@ attitude_t *INS_Init(void)
 
     while (BMI088Init(&hspi1, 1) != BMI088_NO_ERROR)
         ;
+    /* 外部陀螺仪（CH040）走 USART1，作为姿态数据源 */
+    EXT_IMU_Init();
     IMU_Param.scale[X] = 1;
     IMU_Param.scale[Y] = 1;
     IMU_Param.scale[Z] = 1;
@@ -134,7 +137,7 @@ void INS_Task(void)
     // ins update
     if ((count % 1) == 0)
     {
-        BMI088_Read(&BMI088);
+        EXT_IMU_Get(&BMI088);   /* 数据源换成外部陀螺仪 */
 
         INS.Accel[X] = BMI088.Accel[X];
         INS.Accel[Y] = BMI088.Accel[Y];
@@ -179,11 +182,12 @@ void INS_Task(void)
     }
 
     // temperature control
-    if ((count % 2) == 0)
-    {
-        // 500hz
-        IMU_Temperature_Ctrl();
-    }
+    // 换成外部陀螺仪后 BMI088 不再被读取，温度反馈冻结在初值，
+    // 会让加热 PID 积分饱和、加热片持续全功率，这里停用。
+    // if ((count % 2) == 0)
+    // {
+    //     IMU_Temperature_Ctrl();
+    // }
 
     if ((count++ % 1000) == 0)
     {

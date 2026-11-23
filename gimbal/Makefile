@@ -129,6 +129,7 @@ modules/BMI088/bmi088.c \
 modules/imu/BMI088driver.c \
 modules/imu/BMI088Middleware.c \
 modules/imu/ins_task.c \
+modules/imu/ext_imu.c \
 modules/ist8310/ist8310.c \
 modules/master_machine/master_process.c \
 modules/master_machine/seasky_protocol.c \
@@ -211,7 +212,6 @@ C_DEFS =  \
 -DUSE_HAL_DRIVER \
 -DSTM32F407xx \
 -DARM_MATH_CM4 \
--DDISABLE_LOG_SYSTEM 
 
 # AS includes
 AS_INCLUDES =  \
