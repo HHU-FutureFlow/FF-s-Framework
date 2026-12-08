@@ -17,12 +17,15 @@
 #include "daemon.h"
 #include "bsp_log.h"
 #include "cmsis_os.h"
+#include "bsp_dwt.h"
 
 #define RE_RX_BUFFER_SIZE 255u // 裁判系统接收缓冲区大小
 
 static USARTInstance *referee_usart_instance; // 裁判系统串口实例
 static DaemonInstance *referee_daemon;		  // 裁判系统守护进程
 static referee_info_t referee_info;			  // 裁判系统数据
+volatile uint32_t referee_shoot_event_time_us;
+volatile uint32_t referee_shoot_event_generation;
 
 /**
  * @brief  读取裁判数据,中断中读取保证速度
@@ -91,6 +94,9 @@ static void JudgeReadData(uint8_t *buff)
 					break;
 				case ID_shoot_data: // 0x0207
 					memcpy(&referee_info.ShootData, (buff + DATA_Offset), LEN_shoot_data);
+					referee_shoot_event_time_us = (uint32_t)DWT_GetTimeline_us();
+					__DMB();
+					referee_shoot_event_generation++;
 					break;
 				case ID_student_interactive: // 0x0301   syhtodo接收代码未测试
 					memcpy(&referee_info.ReceiveData, (buff + DATA_Offset), LEN_receive_data);

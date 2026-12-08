@@ -24,16 +24,21 @@
 // #define CHASSIS_BOARD //底盘板
 #define GIMBAL_BOARD  //云台板
 
-// #define VISION_USE_VCP  // 已停用(改动清单B): 云台板USB由 SP 协议(sp_protocol)独占, 走1kHz SPProtocolSend
+// #define VISION_USE_VCP  // 已停用: 云台板 USB 由 SP 协议独占
 // #define VISION_USE_UART // 使用串口发送视觉数据
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
 #define YAW_CHASSIS_ALIGN_ECD 6730  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
+/* Measured wheel-to-gun axis correction from two independent wheel-free LIO
+ * forward/backward trials (2026-12-04).  This applies only to the chassis/
+ * navigation frame transform; world-yaw IMU feedback and PVA stay untouched. */
+#define CHASSIS_GUN_YAW_CALIBRATION_DEG 28.0f
 #define YAW_ECD_GREATER_THAN_4096 1 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 5680      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
-#define PITCH_MAX_ANGLE 37.0f           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
-#define PITCH_MIN_ANGLE -31.0f        // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
+#include "gimbal_geometry_config.h"
+#define PITCH_MAX_ANGLE (GIMBAL_PITCH_MAX_RAD*57.295779513f)
+#define PITCH_MIN_ANGLE (GIMBAL_PITCH_MIN_RAD*57.295779513f)
 // 发射参数
 #define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
@@ -53,6 +58,14 @@
 #define FRICTION_SPEED_REF_15 5000.0f
 #define FRICTION_SPEED_REF_18 20000.0f
 #define FRICTION_SPEED_REF_30 40000.0f
+/* Per-wheel calibration.  At the current 22 m/s mechanical setup, equal
+ * numeric references produced 6661 rpm left and 6893 rpm right.  Move both
+ * wheels to their measured mean (6777 rpm), preserving the already calibrated
+ * mean surface speed instead of lowering the projectile speed to the slower
+ * wheel.  These are initial linear calibration values and require a repeated
+ * 1 kHz firing trace before release. */
+#define FRICTION_LEFT_REF_SCALE 1.0f
+#define FRICTION_RIGHT_REF_SCALE 1.0f
 
 
 
@@ -96,10 +109,11 @@ typedef enum
  */
 typedef enum
 {
-    CHASSIS_ZERO_FORCE = 0,    // 电流零输入
-    CHASSIS_ROTATE,            // 小陀螺模式
-    CHASSIS_NO_FOLLOW,         // 不跟随，允许全向平移
-    CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
+    CHASSIS_ZERO_FORCE = 0,     // 电流零输入
+    /* Wire value 1 is retired. Keep 2/3 stable for two-board compatibility. */
+    CHASSIS_NO_FOLLOW = 2,      // 不跟随，允许全向平移
+    CHASSIS_FOLLOW_GIMBAL_YAW = 3, // 跟随模式，底盘叠加角度环控制
+    CHASSIS_NAV_BODY = 4,       // 导航给出的底盘本体系速度，不做云台角旋转
 } chassis_mode_e;
 
 // 云台模式设置
@@ -107,7 +121,7 @@ typedef enum
 {
     GIMBAL_ZERO_FORCE = 0, // 电流零输入
     GIMBAL_FREE_MODE,      // 云台自由运动模式,即与底盘分离(底盘此时应为NO_FOLLOW)反馈值为电机total_angle;似乎可以改为全部用IMU数据?
-    GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
+    GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle
 } gimbal_mode_e;
 
 // 发射模式设置
@@ -168,9 +182,17 @@ typedef struct
 { // 云台角度控制
     float yaw;
     float pitch;
-    float chassis_rotate_wz;
     float yaw_vel;   // yaw 速度前馈(deg/s,视觉下发)
     float yaw_acc;   // yaw 加速度前馈(rad/s^2,视觉下发)
+    float pitch_vel; // pitch 速度前馈(rad/s,视觉下发)
+    float pitch_acc; // pitch 加速度前馈(rad/s^2,视觉下发)
+
+    // 仅在云台板内部使用：区分新的50 Hz PVA帧与200 Hz任务对同一帧的重复消费。
+    // 不进入SP或板间CAN协议。
+    uint32_t pva_generation;
+    uint64_t pva_rx_time_us;
+    uint8_t external_pva; /* Local ownership, never put on CAN/SP wire. */
+    uint8_t manual_origin_ready; /* Local handoff, never put on the wire. */
 
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;
@@ -184,6 +206,7 @@ typedef struct
     friction_mode_e friction_mode;
     Bullet_Speed_e bullet_speed; // 弹速枚举
     uint8_t rest_heat;
+    uint8_t fire_request_sequence; // 每个新SP mode=2脉冲递增一次，不是持续开火电平
     float shoot_rate; // 连续发射的射频,unit per s,发/秒
 } Shoot_Ctrl_Cmd_s;
 typedef struct
@@ -240,6 +263,9 @@ typedef struct
     attitude_t gimbal_imu_data;
     uint16_t yaw_motor_single_round_angle;
     uint16_t pitch_motor_single_round_angle;
+    /* Local message only, never serialized on CAN/SP. */
+    float yaw_joint_rad;
+    float pitch_joint_rad;
 } Gimbal_Upload_Data_s;
 
 typedef struct
@@ -259,5 +285,13 @@ typedef struct
 
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)
+
+/* ---------------- 视觉SP下发 yaw 目标全局变量 ----------------
+ * 由 cmd 模块 RobotCMDTask 视觉分支(VisionAimSet)每周期写入,
+ * gimbal 模块 GimbalTask 优先引用作为 yaw 目标(遥控/键鼠作备份),
+ * 供其他模块/调试观测直接引用.
+ */
+extern volatile float vision_yaw_target_deg;  // 视觉SP下发yaw目标角度(deg, 符号已取反)
+extern volatile uint8_t vision_yaw_target_valid; // 1=当前周期视觉目标有效 0=掉帧/未控制/非视觉模式
 
 #endif // !ROBOT_DEF_H

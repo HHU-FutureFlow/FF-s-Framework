@@ -66,6 +66,10 @@ typedef struct
     uint8_t init;
 } INS_t;
 
+/* Coherent local sample, published only after a complete INS update. */
+typedef struct { float q[4],gyro[3]; uint32_t time_us; } INS_KinematicSample;
+uint32_t INS_GetKinematicSample(INS_KinematicSample *out);
+
 /* 用于修正安装误差的参数 */
 typedef struct
 {

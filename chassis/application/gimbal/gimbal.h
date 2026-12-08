@@ -12,5 +12,7 @@ void GimbalInit();
  * 
  */
 void GimbalTask();
+void GimbalCommunicationTask(void);
+void GimbalMotorCommandCommitted(void);
 
 #endif // GIMBAL_H

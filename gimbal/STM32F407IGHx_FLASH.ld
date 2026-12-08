@@ -77,6 +77,8 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
+  .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } >FLASH
+
   /* The program code and other data goes into FLASH */
   .text :
   {

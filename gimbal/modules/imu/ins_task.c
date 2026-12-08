@@ -18,9 +18,24 @@
 #include "tim.h"
 #include "user_lib.h"
 #include "general_def.h"
-#include "master_process.h"
 
 INS_t INS; // 开放为全局,供 sp_protocol(SP协议视觉上报)读取云台板自身反馈(见改动清单E)
+/* Read-only diagnostics for the gravity observation gate.  No CAN/UART load. */
+volatile float dbg_imu_vibration_energy_m2_s4;
+volatile uint32_t dbg_imu_gravity_accepted_samples;
+volatile uint32_t dbg_imu_gravity_rejected_samples;
+static INS_KinematicSample kinematic_samples[2];
+static volatile uint32_t kinematic_generation;
+uint32_t INS_GetKinematicSample(INS_KinematicSample *out) {
+    uint32_t generation;
+    do {
+        generation=kinematic_generation;
+        __DMB();
+        *out=kinematic_samples[generation&1U];
+        __DMB();
+    } while(generation!=kinematic_generation);
+    return generation;
+}
 static IMU_Param_t IMU_Param;
 static PIDInstance TempCtrl = {0};
 
@@ -29,9 +44,9 @@ const float yb[3] = {0, 1, 0};
 const float zb[3] = {0, 0, 1};
 
 // 用于获取两次采样之间的时间间隔
-static uint32_t INS_DWT_Count = 0;
+static uint32_t imu_sample_us,previous_imu_sample_us;
 static float dt = 0, t = 0;
-static float RefTemp = 40; // 恒温设定温度
+static float RefTemp = IMU_TARGET_TEMP_C; // 恒温设定温度
 
 static void IMU_Param_Correction(IMU_Param_t *param, float gyro[3], float accel[3]);
 
@@ -68,13 +83,29 @@ static void InitQuaternion(float *init_q4)
     for (uint8_t i = 0; i < 3; ++i)
         acc_init[i] /= 100;
     Norm3d(acc_init);
-    // 计算原始加速度矢量和导航系重力加速度矢量的夹角
-    float angle = acosf(Dot3d(acc_init, gravity_norm));
+    // 计算原始加速度矢量和导航系重力加速度矢量的夹角。两向量平行时
+    // 叉积为零，不能继续归一化；同向对应单位四元数，反向选择确定的
+    // X 轴完成 180 度旋转。
+    float dot = float_constrain(Dot3d(acc_init, gravity_norm), -1.0f, 1.0f);
     Cross3d(acc_init, gravity_norm, axis_rot);
-    Norm3d(axis_rot);
+    float axis_norm_sq = axis_rot[0] * axis_rot[0] +
+                         axis_rot[1] * axis_rot[1] +
+                         axis_rot[2] * axis_rot[2];
+    if (axis_norm_sq < 1.0e-12f)
+    {
+        init_q4[0] = dot >= 0.0f ? 1.0f : 0.0f;
+        init_q4[1] = dot >= 0.0f ? 0.0f : 1.0f;
+        init_q4[2] = 0.0f;
+        init_q4[3] = 0.0f;
+        return;
+    }
+    float angle = acosf(dot);
+    float axis_inv_norm = 1.0f / sqrtf(axis_norm_sq);
+    for (uint8_t i = 0; i < 3; ++i)
+        axis_rot[i] *= axis_inv_norm;
     init_q4[0] = cosf(angle / 2.0f);
-    for (uint8_t i = 0; i < 2; ++i)
-        init_q4[i + 1] = axis_rot[i] * sinf(angle / 2.0f); // 轴角公式,第三轴为0(没有z轴分量)
+    for (uint8_t i = 0; i < 3; ++i)
+        init_q4[i + 1] = axis_rot[i] * sinf(angle / 2.0f);
 }
 
 attitude_t *INS_Init(void)
@@ -86,19 +117,26 @@ attitude_t *INS_Init(void)
 
     HAL_TIM_PWM_Start(&htim10, TIM_CHANNEL_1);
 
-    while (BMI088Init(&hspi1, 1) != BMI088_NO_ERROR)
+    // Online control must start immediately. A 6000-sample synchronous gyro
+    // calibration blocks every task and restarts whenever the chassis moves.
+    // Use the measured offline offsets here; calibration is a separate bench
+    // procedure and its result is written back to BMI088driver.h.
+    while (BMI088Init(&hspi1, IMU_ONLINE_CALIBRATION_AT_BOOT) != BMI088_NO_ERROR)
         ;
     IMU_Param.scale[X] = 1;
     IMU_Param.scale[Y] = 1;
     IMU_Param.scale[Z] = 1;
-    IMU_Param.Yaw = -90;
-    IMU_Param.Pitch = 0;
-    IMU_Param.Roll = 0;
+    IMU_Param.Yaw = IMU_MOUNT_YAW_DEG;
+    IMU_Param.Pitch = IMU_MOUNT_PITCH_DEG;
+    IMU_Param.Roll = IMU_MOUNT_ROLL_DEG;
     IMU_Param.flag = 1;
 
     float init_quaternion[4] = {0};
     InitQuaternion(init_quaternion);
-    IMU_QuaternionEKF_Init(init_quaternion, 10, 0.001, 1000000, 1, 0);
+    /* Gravity is a slow reference, not the 1 kHz angular-rate feedback.
+     * The 80 ms acceleration filter removes flywheel vibration before the
+     * EKF normalizes the vector; gyro propagation remains at 1 kHz. */
+    IMU_QuaternionEKF_Init(init_quaternion, 10, 0.001, 1000000, 1, 0.08f);
     // imu heat init
     PID_Init_Config_s config = {.MaxOut = 2000,
                                 .IntegralLimit = 300,
@@ -111,8 +149,12 @@ attitude_t *INS_Init(void)
 
     // noise of accel is relatively big and of high freq,thus lpf is used
     INS.AccelLPF = 0.0085;
-    DWT_GetDeltaT(&INS_DWT_Count);
     return (attitude_t *)&INS.Gyro; // @todo: 这里偷懒了,不要这样做! 修改INT_t结构体可能会导致异常,待修复.
+}
+
+attitude_t *INS_GetAttitudeStorage(void)
+{
+    return (attitude_t *)&INS.Gyro;
 }
 
 /* 注意以1kHz的频率运行此任务 */
@@ -121,13 +163,17 @@ void INS_Task(void)
     static uint32_t count = 0;
     const float gravity[3] = {0, 0, 9.81f};
 
-    dt = DWT_GetDeltaT(&INS_DWT_Count);
-    t += dt;
-
     // ins update
     if ((count % 1) == 0)
     {
         BMI088_Read(&BMI088);
+        /* Epoch is acquisition completion, not the end of EKF computation.
+         * Integrate real sample intervals; do not hide a real scheduling gap
+         * by replacing it with a nominal 1 ms. */
+        imu_sample_us=(uint32_t)DWT_GetTimeline_us();
+        dt=previous_imu_sample_us?(uint32_t)(imu_sample_us-previous_imu_sample_us)*1e-6f:.001f;
+        previous_imu_sample_us=imu_sample_us;
+        t+=dt;
 
         INS.Accel[X] = BMI088.Accel[X];
         INS.Accel[Y] = BMI088.Accel[Y];
@@ -145,6 +191,11 @@ void INS_Task(void)
 
         // 核心函数,EKF更新四元数
         IMU_QuaternionEKF_Update(INS.Gyro[X], INS.Gyro[Y], INS.Gyro[Z], INS.Accel[X], INS.Accel[Y], INS.Accel[Z], dt);
+        dbg_imu_vibration_energy_m2_s4 = QEKF_INS.accel_vibration_energy;
+        if (QEKF_INS.gravity_observation_valid)
+            dbg_imu_gravity_accepted_samples++;
+        else
+            dbg_imu_gravity_rejected_samples++;
 
         memcpy(INS.q, QEKF_INS.q, sizeof(QEKF_INS.q));
 
@@ -166,8 +217,8 @@ void INS_Task(void)
         INS.Pitch = QEKF_INS.Pitch;
         INS.Roll = QEKF_INS.Roll;
         INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
+        INS.ready = 1;
 
-        VisionSetAltitude(INS.Yaw, INS.Pitch, INS.Roll);
     }
 
     // temperature control
@@ -181,6 +232,23 @@ void INS_Task(void)
     {
         // 1Hz 可以加入monitor函数,检查IMU是否正常运行/离线
     }
+    unsigned next=(kinematic_generation+1U)&1U;
+    memcpy(kinematic_samples[next].q,INS.q,sizeof(INS.q));
+    memcpy(kinematic_samples[next].gyro,INS.Gyro,sizeof(INS.Gyro));
+    memcpy(kinematic_samples[next].accel,INS.Accel,sizeof(INS.Accel));
+    kinematic_samples[next].gyro_bias[0]=QEKF_INS.GyroBias[0];
+    kinematic_samples[next].gyro_bias[1]=QEKF_INS.GyroBias[1];
+    kinematic_samples[next].accel_norm=QEKF_INS.accl_norm;
+    kinematic_samples[next].chi_square=QEKF_INS.ChiSquare_Data[0];
+    kinematic_samples[next].adaptive_gain=QEKF_INS.AdaptiveGainScale;
+    kinematic_samples[next].stable=QEKF_INS.StableFlag;
+    kinematic_samples[next].converged=QEKF_INS.ConvergeFlag;
+    kinematic_samples[next].time_us=imu_sample_us;
+    __DMB();
+    /* One aligned word publishes both slot and generation. A higher-priority
+     * motor task cannot observe a new timestamp with the old generation. */
+    kinematic_generation++;
+
 }
 
 /**

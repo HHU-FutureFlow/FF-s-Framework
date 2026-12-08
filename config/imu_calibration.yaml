@@ -1,0 +1,70 @@
+status: OFFLINE_OFFSETS_IMMEDIATE_BOOT
+frame_contract: INS quaternion/gyro are after mount correction; geometry transforms
+  must use that corrected INS frame
+boards:
+  gimbal:
+    settings:
+      IMU_MOUNT_YAW_DEG: -90.0
+      IMU_MOUNT_PITCH_DEG: 0.0
+      IMU_MOUNT_ROLL_DEG: 0.0
+      IMU_ONLINE_CALIBRATION_AT_BOOT: 0
+      IMU_TARGET_TEMP_C: 40
+    profiles:
+      0:
+        GxOFFSET: 0.00247530174
+        GyOFFSET: 0.000393082853
+        GzOFFSET: -0.00142723952
+        gNORM: 9.69293118
+      1:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785
+      2:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785
+      3:
+        GxOFFSET: 0.00270364084
+        GyOFFSET: -0.000532632112
+        GzOFFSET: 0.00478090625
+        gNORM: 9.73574924
+      4:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785
+  chassis:
+    settings:
+      IMU_MOUNT_YAW_DEG: 0.0
+      IMU_MOUNT_PITCH_DEG: 0.0
+      IMU_MOUNT_ROLL_DEG: 0.0
+      IMU_ONLINE_CALIBRATION_AT_BOOT: 0
+      IMU_TARGET_TEMP_C: 40
+    profiles:
+      0:
+        GxOFFSET: 0.00247530174
+        GyOFFSET: 0.000393082853
+        GzOFFSET: 0.000393082853
+        gNORM: 9.69293118
+      1:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785
+      2:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785
+      3:
+        GxOFFSET: 0.00270364084
+        GyOFFSET: -0.000532632112
+        GzOFFSET: 0.00478090625
+        gNORM: 9.73574924
+      4:
+        GxOFFSET: 0.0007222
+        GyOFFSET: -0.001786
+        GzOFFSET: 0.0004346
+        gNORM: 9.876785

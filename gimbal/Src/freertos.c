@@ -22,6 +22,7 @@
 #include "task.h"
 #include "main.h"
 #include "cmsis_os.h"
+#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -122,10 +123,13 @@ void MX_FREERTOS_Init(void) {
 /* USER CODE END Header_StartDefaultTask */
 void StartDefaultTask(void const * argument)
 {
-  /* init code for USB_DEVICE */
-  MX_USB_DEVICE_Init();
+  /* USB is initialized in main before application/peripheral startup. */
   /* USER CODE BEGIN StartDefaultTask */
-  osThreadTerminate(NULL); // 避免空置和切换占用cpu
+  (void)argument;
+  /* USB recovery is serviced by the proven 100 Hz daemon task.  Keep this
+   * generated task dormant so it cannot race the USB stack. */
+  vTaskDelete(NULL);
+  for (;;) { }
   /* USER CODE END StartDefaultTask */
 }
 

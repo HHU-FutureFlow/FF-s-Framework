@@ -176,6 +176,11 @@ static void DecodeDJIMotor(CANInstance *_instance)
     else if (measure->ecd - measure->last_ecd < -4096)
         measure->total_round++;
     measure->total_angle = measure->total_round * 360 + measure->angle_single_round;
+    /* Wheel odometry samples this motor through DJIMotorGetFeedback().
+     * Publish the timestamp and generation after the measurement is complete. */
+    motor->feedback_time_us = (uint32_t)DWT_GetTimeline_us();
+    __DMB();
+    motor->feedback_generation++;
 }
 
 static void DJIMotorLostCallback(void *motor_ptr)
@@ -355,7 +360,10 @@ void PowerControl()
     {
         if (sender_enable_flag[i])
         {
-            CANTransmit(&sender_assignment[i], 1);
+            /* This is a 1 kHz level command. A delayed current sample is
+             * obsolete by the next tick; never spend a full control period
+             * waiting for a CAN mailbox or replay an old nonzero current. */
+            CANTransmitLatest(&sender_assignment[i]);
         }
     }
 }

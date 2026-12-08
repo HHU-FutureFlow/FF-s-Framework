@@ -1,3 +1,8 @@
+volatile unsigned int dbg_can_tx_mailbox_timeout;
+volatile unsigned int dbg_can_tx_enqueue_failure;
+volatile unsigned int dbg_can_ext_rx_count;
+volatile unsigned int dbg_can_tx_latest_busy;
+volatile unsigned int dbg_can_tx_expired_mailboxes;
 #include "bsp_can.h"
 #include "main.h"
 #include "memory.h"
@@ -7,6 +12,71 @@
 
 static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
 static uint8_t idx;
+
+/* RAM-only diagnostics. Counts are observed transitions, not every bus error. */
+typedef struct {
+    uint32_t first_error_esr;
+    uint32_t last_error_esr;
+    uint32_t bus_off_count;
+    uint32_t recovery_count;
+    uint32_t tx_frames;
+    uint32_t rx_frames;
+    uint32_t last_error_ms;
+    uint32_t bus_off;
+} CANDiagnostics;
+volatile CANDiagnostics dbg_can_bus[2];
+static uint32_t mailbox_started_us[2][3];
+static uint8_t mailbox_tracked[2][3];
+static CANInstance *mailbox_owner[2][3];
+static uint8_t mailbox_payload[2][3][8],mailbox_length[2][3];
+static uint32_t mailbox_submit_us[2][3];
+
+/* bxCAN can remain error-passive on missing ACK without entering bus-off.
+ * Bound hardware retries too: expiring only the software envelope is not
+ * enough when all three mailboxes still contain old fragments. No waiting. */
+static void CANExpireMailboxes(CAN_HandleTypeDef *hcan,uint32_t now)
+{
+    const unsigned bus=hcan==&hcan1?0U:1U;
+    uint32_t expired=0;
+    for(unsigned i=0;i<3;i++) {
+        if(!(hcan->Instance->sTxMailBox[i].TIR & CAN_TI0R_TXRQ)) {
+            mailbox_tracked[bus][i]=0;
+        } else if(!mailbox_tracked[bus][i]) {
+            mailbox_tracked[bus][i]=1;
+            mailbox_started_us[bus][i]=now;
+        } else if((uint32_t)(now-mailbox_started_us[bus][i])>=20000U) {
+            expired|=1U<<i;
+            mailbox_tracked[bus][i]=0;
+            dbg_can_tx_expired_mailboxes++;
+        }
+    }
+    if(expired)HAL_CAN_AbortTxRequest(hcan,expired);
+}
+
+static uint8_t CANObserveStatus(CAN_HandleTypeDef *hcan)
+{
+    volatile CANDiagnostics *d = &dbg_can_bus[hcan == &hcan1 ? 0 : 1];
+    const uint32_t esr = hcan->Instance->ESR;
+    if (esr & (CAN_ESR_LEC | CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF)) {
+        if (!d->first_error_esr)
+            d->first_error_esr = esr;
+        d->last_error_esr = esr;
+        d->last_error_ms = HAL_GetTick();
+    }
+    if (esr & CAN_ESR_BOFF) {
+        if (!d->bus_off) {
+            d->bus_off_count++;
+            /* Do not replay stale motor/trajectory frames after recovery. */
+            HAL_CAN_AbortTxRequest(hcan, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
+        }
+        d->bus_off = 1;
+        return 0;
+    }
+    if (d->bus_off)
+        d->recovery_count++;
+    d->bus_off = 0;
+    return 1;
+}
 
 static uint32_t CANPackFilterWord(uint32_t id, uint32_t id_type, uint32_t rtr)
 {
@@ -63,6 +133,9 @@ static void CANServiceInit(void)
     HAL_CAN_Start(&hcan1);
     HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
     HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO1_MSG_PENDING);
+    HAL_NVIC_SetPriority(CAN1_TX_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(CAN1_TX_IRQn);
+    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_TX_MAILBOX_EMPTY);
     HAL_CAN_Start(&hcan2);
     HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO0_MSG_PENDING);
     HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO1_MSG_PENDING);
@@ -95,9 +168,12 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
         }
     }
 
-    instance = (CANInstance *)malloc(sizeof(CANInstance));
-    if (instance == NULL)
+    /* Match the HAL's optimized 64-bit header loads even if the legacy heap
+     * happens to start at an odd address.  CAN instances are never freed. */
+    void *const allocation = malloc(sizeof(CANInstance) + 7U);
+    if (allocation == NULL)
         return NULL;
+    instance = (CANInstance *)(((uintptr_t)allocation + 7U) & ~(uintptr_t)7U);
     memset(instance, 0, sizeof(CANInstance));
 
     instance->can_handle = config->can_handle;
@@ -129,26 +205,91 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
     if (_instance == NULL)
         return 0;
 
+    /* bxCAN ABOM handles recovery; never spend the motor loop waiting on BOFF. */
+    if (!CANObserveStatus(_instance->can_handle))
+        return 0;
+    CANExpireMailboxes(_instance->can_handle,(uint32_t)DWT_GetTimeline_us());
+
+    if (timeout <= 0.0f && HAL_CAN_GetTxMailboxesFreeLevel(_instance->can_handle) == 0) {
+        dbg_can_tx_latest_busy++;
+        return 0;
+    }
+
     dwt_start = DWT_GetTimeline_ms();
     while (HAL_CAN_GetTxMailboxesFreeLevel(_instance->can_handle) == 0)
     {
         if (DWT_GetTimeline_ms() - dwt_start > timeout)
         {
-            LOGWARNING("[bsp_can] CAN MAILbox full! failed to add msg to mailbox. Cnt [%d]", busy_count);
+            dbg_can_tx_mailbox_timeout++;
             busy_count++;
             return 0;
         }
     }
 
     wait_time = DWT_GetTimeline_ms() - dwt_start;
+    const uint32_t submitted=(uint32_t)DWT_GetTimeline_us();
     if (HAL_CAN_AddTxMessage(_instance->can_handle, &_instance->txconf, _instance->tx_buff, &_instance->tx_mailbox))
     {
-        LOGWARNING("[bsp_can] CAN bus BUS! cnt:%d", busy_count);
+        dbg_can_tx_enqueue_failure++;
         busy_count++;
         return 0;
     }
+    dbg_can_bus[_instance->can_handle == &hcan1 ? 0 : 1].tx_frames++;
+    const unsigned bus=_instance->can_handle==&hcan1?0U:1U;
+    const uint32_t accepted=(uint32_t)DWT_GetTimeline_us();
+    for(unsigned i=0;i<3;i++)if(_instance->tx_mailbox & (1U<<i)) {
+        mailbox_started_us[bus][i]=accepted;
+        mailbox_tracked[bus][i]=1;
+        mailbox_submit_us[bus][i]=submitted;
+        mailbox_length[bus][i]=(uint8_t)_instance->txconf.DLC;
+        memcpy(mailbox_payload[bus][i],_instance->tx_buff,8);
+        __DMB();
+        mailbox_owner[bus][i]=_instance;
+    }
     return 1;
 }
+
+/* Periodic motor output is a sampled latest value, not a queue.  If an ACK
+ * fault leaves the previous sample in a hardware mailbox, discard that old
+ * sample before publishing the next one.  Multi-frame CANComm traffic keeps
+ * using CANTransmit() so its fragments are not replaced. */
+uint8_t CANTransmitLatest(CANInstance *instance)
+{
+    if(instance==NULL)return 0;
+    CAN_HandleTypeDef *hcan=instance->can_handle;
+    const unsigned bus=hcan==&hcan1?0U:1U;
+    uint32_t pending=0;
+    for(unsigned i=0;i<3;i++) {
+        if(mailbox_owner[bus][i]==instance &&
+           (hcan->Instance->sTxMailBox[i].TIR&CAN_TI0R_TXRQ)) {
+            mailbox_owner[bus][i]=NULL;
+            mailbox_tracked[bus][i]=0;
+            pending|=1U<<i;
+        }
+    }
+    if(pending)HAL_CAN_AbortTxRequest(hcan,pending);
+    return CANTransmit(instance,0.0f);
+}
+
+static void CANRecordTransmit(CAN_HandleTypeDef *hcan,unsigned slot)
+{
+    const unsigned bus=hcan==&hcan1?0U:1U;
+    CANInstance *owner=mailbox_owner[bus][slot];
+    mailbox_owner[bus][slot]=NULL;
+    if(!owner)return;
+    owner->tx_submit_us=mailbox_submit_us[bus][slot];
+    owner->tx_complete_us=(uint32_t)DWT_GetTimeline_us();
+    owner->tx_completed_len=mailbox_length[bus][slot];
+    memcpy(owner->tx_completed_data,mailbox_payload[bus][slot],8);
+    __DMB();
+    owner->tx_generation++;
+}
+void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan){CANRecordTransmit(hcan,0);}
+void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan){CANRecordTransmit(hcan,1);}
+void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *hcan){CANRecordTransmit(hcan,2);}
+void HAL_CAN_TxMailbox0AbortCallback(CAN_HandleTypeDef *hcan){mailbox_owner[hcan==&hcan1?0:1][0]=NULL;}
+void HAL_CAN_TxMailbox1AbortCallback(CAN_HandleTypeDef *hcan){mailbox_owner[hcan==&hcan1?0:1][1]=NULL;}
+void HAL_CAN_TxMailbox2AbortCallback(CAN_HandleTypeDef *hcan){mailbox_owner[hcan==&hcan1?0:1][2]=NULL;}
 
 void CANSetDLC(CANInstance *_instance, uint8_t length)
 {
@@ -160,21 +301,17 @@ void CANSetDLC(CANInstance *_instance, uint8_t length)
 
 static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
 {
-    static CAN_RxHeaderTypeDef rxconf;
+    CAN_RxHeaderTypeDef rxconf;
     uint8_t can_rx_buff[8];
 
     while (HAL_CAN_GetRxFifoFillLevel(_hcan, fifox))
     {
-        HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff);
+        if(HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff)!=HAL_OK)break;
+        if(rxconf.RTR!=CAN_RTR_DATA || rxconf.DLC>sizeof(can_rx_buff))continue;
+        dbg_can_bus[_hcan == &hcan1 ? 0 : 1].rx_frames++;
 
         if (_hcan == &hcan1 && rxconf.IDE == CAN_ID_EXT)
-        {
-            LOGINFO("[bsp_can] CAN1 EXT rx id=0x%08lX dlc=%lu data=%02X %02X %02X %02X %02X %02X %02X %02X",
-                    rxconf.ExtId,
-                    rxconf.DLC,
-                    can_rx_buff[0], can_rx_buff[1], can_rx_buff[2], can_rx_buff[3],
-                    can_rx_buff[4], can_rx_buff[5], can_rx_buff[6], can_rx_buff[7]);
-        }
+            dbg_can_ext_rx_count++; /* No formatted logging in RX interrupt. */
 
         for (size_t i = 0; i < idx; ++i)
         {
@@ -189,7 +326,8 @@ static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
                         memcpy(can_instance[i]->rx_buff, can_rx_buff, rxconf.DLC);
                         can_instance[i]->can_module_callback(can_instance[i]);
                     }
-                    return;
+                    /* Drain queued frames before leaving the FIFO callback. */
+                    break;
                 }
             }
         }

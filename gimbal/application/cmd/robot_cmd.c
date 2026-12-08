@@ -12,15 +12,19 @@ static uint8_t yaw_test_last_key_count;
 #endif
 
 #include "robot_cmd.h"
+#include "gimbal.h"
 // module
 #include "remote_control.h"
 #include "ins_task.h"
-#include "master_process.h"
 #include "sp_protocol.h"
 #include "message_center.h"
 #include "general_def.h"
 #include "dji_motor.h"
 #include "bmi088.h"
+#include "gimbal_local_control.h"
+#include "shoot.h"
+#include "shoot_gate_logic.h"
+#include "single_shot_contract.h"
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
@@ -28,6 +32,23 @@ static uint8_t yaw_test_last_key_count;
 #include "crc8.h"
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
+
+/* Initial commissioning limits, shared with FF temporary navigation. These
+ * constrain operator input, not the external vision PVA. */
+#define CHASSIS_MANUAL_MAX_MM_S 400.0f
+#define CHASSIS_NAV_MAX_M_S 0.4f
+#define CHASSIS_NAV_MAX_WZ_RAD_S 1.0f
+#define CHASSIS_NAV_TIMEOUT_MS 100U
+
+static void LimitPlanarSpeed(float *vx, float *vy, float limit)
+{
+    const float magnitude = sqrtf((*vx) * (*vx) + (*vy) * (*vy));
+    if (magnitude > limit) {
+        const float factor = limit / magnitude;
+        *vx *= factor; *vy *= factor;
+    }
+}
 
 // 裁判系统真实弹速反馈(m/s), 定义于 referee_task.c, 取值自裁判 0x0207 ShootData.bullet_speed
 extern volatile float dbg_bullet_speed;
@@ -35,6 +56,13 @@ extern volatile float dbg_bullet_speed;
 // VarScope 观测变量: 视觉SP下发 yaw 命令(deg) / 实际写入云台 yaw 目标(deg)
 volatile float dbg_vision_yaw_cmd = 0.0f;
 volatile float dbg_gimbal_yaw_ref = 0.0f;
+// 视觉SP下发 yaw 目标全局变量(robot_def.h extern 声明):
+//   视觉分支每周期写入, gimbal 任务优先引用; 非视觉/掉帧时置 invalid, 回退遥控链路
+volatile float vision_yaw_target_deg = 0.0f;
+volatile uint8_t vision_yaw_target_valid = 0;
+/* Manual-stick shaping is separate from external vision PVA. */
+static float manual_yaw_velocity_deg_s;
+static uint8_t manual_pva_subtick;
 // VarScope 观测变量: 视觉SP下发 pitch 原始值(rad) / 取反转deg后的命令(deg)
 volatile float dbg_vision_pitch = 0.0f;
 volatile float dbg_vision_pitch_cmd = 0.0f;
@@ -45,6 +73,22 @@ volatile float dbg_rc_rocker_l1 = 0.0f; // 左竖直
 volatile float dbg_rc_rocker_r_ = 0.0f; // 右水平
 volatile float dbg_rc_rocker_r1 = 0.0f; // 右竖直
 volatile float dbg_rc_dial      = 0.0f; // 拨轮
+volatile float dbg_shoot_gate_error_rad = NAN;
+volatile uint8_t dbg_shoot_gate_armed = 0;
+volatile uint8_t dbg_shoot_gate_aligned = 0;
+volatile uint8_t dbg_shoot_gate_generation_match = 0;
+/* Runtime-only launcher calibration parameter.  It is intentionally local to
+ * the gimbal command producer and is forwarded in the existing compact loader
+ * packet; changing it does not add CAN traffic or alter the PVA contract. */
+volatile float dbg_continuous_fire_rate_hz = CONTINUOUS_FIRE_RATE_HZ;
+
+static float ContinuousFireRateHz(void)
+{
+    const float rate = dbg_continuous_fire_rate_hz;
+    return isfinite(rate) && rate >= 1.0f && rate <= 16.0f
+               ? rate
+               : CONTINUOUS_FIRE_RATE_HZ;
+}
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
@@ -62,9 +106,19 @@ static float LimitPitchTarget(float pitch_target)
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
 #include "can_comm.h"
+#include "gimbal_link.h"
+#include "gimbal_geometry_config.h"
 static CANCommInstance *cmd_can_comm; // 双板通信
-static CANInstance *rc_can_tx;        // 遥控原始值转发(CAN 0x352, 云台→底盘, 仅发送)
-static RC_Trans_Data_s rc_trans_send; // 转发帧打包缓冲区
+
+uint32_t RobotCMDChassisWheel(ChassisWheelPacket *wheel, uint32_t *sample_us)
+{
+    uint32_t first_us, complete_us;
+    if (!cmd_can_comm || !CANCommIsOnline(cmd_can_comm)) return 0U;
+    const uint32_t generation=CANCommSnapshot(cmd_can_comm,wheel,&first_us,&complete_us);
+    if (!generation || !wheel->valid || wheel->sample_age_us > 20000U) return 0U;
+    *sample_us=first_us-wheel->sample_age_us;
+    return generation;
+}
 #endif
 #ifdef ONE_BOARD
 static Publisher_t *chassis_cmd_pub;   // 底盘控制消息发布者
@@ -72,23 +126,25 @@ static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
 #endif                                 // ONE_BOARD
 
 static Chassis_Ctrl_Cmd_s chassis_cmd_send;      // 发送给底盘应用的信息,包括控制信息和UI绘制相关
-static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
 
-static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
-static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
-static Vision_Send_s vision_send_data;  // 视觉发送数据
-
+static RC_ctrl_t rc_snapshot[2];
+static RC_ctrl_t *rc_data=rc_snapshot;              // 遥控器数据,初始化时返回
 static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
-static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
-static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
+/* SP mode=2 is an event pulse, not a level-controlled burst. Process each
+ * received SP generation once and carry a compact monotonic count over CAN. */
+static uint32_t fire_request_last_generation;
+static uint8_t fire_request_last_sp_mode;
+static uint8_t fire_request_sequence;
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
+static gimbal_mode_e previous_gimbal_mode = GIMBAL_ZERO_FORCE;
+static uint8_t previous_left_switch;
 
 BMI088Instance *bmi088_test; // 云台IMU
 BMI088_Data_t bmi088_data;
@@ -155,13 +211,10 @@ void RobotCMDInit()
     //     },
     // };
     //bmi088_test = BMI088Register(&bmi088_config);
-   rc_data = RemoteControlInit(&huart3);   // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
-    // vision_recv_data = VisionInit(&huart1); // 已停用(改动清单C): 旧VCP协议停用, USB由SP协议(sp_protocol)独占; vision_recv_data保持NULL仅供旧分支兼容
-
+   RemoteControlInit(&huart3);   // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-    shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
 #ifdef ONE_BOARD // 双板兼容
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
@@ -174,18 +227,11 @@ void RobotCMDInit()
             .tx_id = 0x312,
             .rx_id = 0x311,
         },
-        .recv_data_len = sizeof(Chassis_Upload_Data_s),
-        .send_data_len = sizeof(Chassis_Ctrl_Cmd_s),
+        .recv_data_len = sizeof(ChassisWheelPacket),
+        .send_data_len = sizeof(ChassisDrivePacket),
     };
     cmd_can_comm = CANCommInit(&comm_conf);
 
-    // 遥控原始值转发 CAN 实例: 云台板仅发送(0x352), 无人回发该 ID, rx 占位避免过滤器冲突
-    CAN_Init_Config_s rc_tx_config = {
-        .can_handle = &hcan1,
-        .tx_id = 0x352,
-        .rx_id = 0x352,
-    };
-    rc_can_tx = CANRegister(&rc_tx_config);
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch =
         (PITCH_MAX_ANGLE + PITCH_MIN_ANGLE) * 0.5f;
@@ -218,6 +264,13 @@ static void CalcOffsetAngle()
     else
         chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
 #endif
+    /* The chassis receives gun-frame RC translation and rotates it to wheel
+     * axes using -offset_angle.  Independent LiDAR displacement shows the
+     * physical travel axis +28 deg from the old gun-frame estimate, so add
+     * the measured correction here.  Navigation body-frame commands bypass
+     * this offset and remain unchanged. */
+    chassis_cmd_send.offset_angle = remainderf(
+        chassis_cmd_send.offset_angle + CHASSIS_GUN_YAW_CALIBRATION_DEG, 360.0f);
 }
 
 /**
@@ -226,18 +279,6 @@ static void CalcOffsetAngle()
  */
 static void RemoteControlSet()
 {
-    // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
-    if (switch_is_down(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[下],底盘跟随云台
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[中],底盘和云台分离,底盘保持不转动
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
-    }
-
     // 云台参数,确定云台控制数据
     if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
     {
@@ -247,15 +288,43 @@ static void RemoteControlSet()
     // 左侧开关状态为[下],纯遥控器拨杆控制(视觉模式左[中]已由VisionAimSet独占, 此处不再引用vision_recv_data避免空指针)
     if (switch_is_down(rc_data[TEMP].rc.switch_left))
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        if (abs(rc_data[TEMP].rc.rocker_l_) > 20) // 左摇杆水平中位死区: 残留绝对值超过20才累加yaw,消除中位漂移
-            gimbal_cmd_send.yaw += 0.001f * (float)rc_data[TEMP].rc.rocker_l_;
-        gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
+        /* Manual control submits the same 20 ms PVA segments as the host
+         * path.  The 1 kHz gimbal task expands each segment; RobotCMDTask must
+         * not replace the reference every 5 ms with a different time base. */
+        if(manual_pva_subtick==0U) {
+            const float segment_s=.020f;
+            const float old_velocity_deg_s=manual_yaw_velocity_deg_s;
+            const float yaw_target_velocity_deg_s=abs(rc_data[TEMP].rc.rocker_l_)>20?
+                .2f*(float)rc_data[TEMP].rc.rocker_l_:0.0f;
+            /* Bound only the manual reference acceleration.  External vision
+             * PVA and the 1 kHz LQR/ESO controller remain unchanged. */
+            const float max_velocity_step_deg_s=20.0f*RAD_2_DEGREE*segment_s;
+            float velocity_step_deg_s=yaw_target_velocity_deg_s-old_velocity_deg_s;
+            if(velocity_step_deg_s>max_velocity_step_deg_s)
+                velocity_step_deg_s=max_velocity_step_deg_s;
+            else if(velocity_step_deg_s< -max_velocity_step_deg_s)
+                velocity_step_deg_s= -max_velocity_step_deg_s;
+            manual_yaw_velocity_deg_s=old_velocity_deg_s+velocity_step_deg_s;
+            if(gimbal_cmd_send.manual_origin_ready)
+                gimbal_cmd_send.yaw+=old_velocity_deg_s*segment_s;
+            gimbal_cmd_send.yaw_vel=manual_yaw_velocity_deg_s;
+            gimbal_cmd_send.yaw_acc=0.0f;
+            if (abs(rc_data[TEMP].rc.rocker_l1) > 20)
+                gimbal_cmd_send.pitch += 0.004f * (float)rc_data[TEMP].rc.rocker_l1;
+            gimbal_cmd_send.pitch_vel=0.0f;
+            gimbal_cmd_send.pitch_acc=0.0f;
+        }
+        manual_pva_subtick=(uint8_t)((manual_pva_subtick+1U)&3U);
     }
     // 云台软件限位
 
     // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
-    chassis_cmd_send.vx = 30.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
-    chassis_cmd_send.vy = 30.0f * (float)rc_data[TEMP].rc.rocker_r1; // 1数值方向
+    chassis_cmd_send.vx = abs(rc_data[TEMP].rc.rocker_r_) > 20 ?
+        CHASSIS_MANUAL_MAX_MM_S * (float)rc_data[TEMP].rc.rocker_r_ / 660.0f : 0.0f;
+    chassis_cmd_send.vy = abs(rc_data[TEMP].rc.rocker_r1) > 20 ?
+        CHASSIS_MANUAL_MAX_MM_S * (float)rc_data[TEMP].rc.rocker_r1 / 660.0f : 0.0f;
+    LimitPlanarSpeed(&chassis_cmd_send.vx, &chassis_cmd_send.vy,
+                     CHASSIS_MANUAL_MAX_MM_S);
 
     // 发射参数
     if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
@@ -274,7 +343,7 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
-    shoot_cmd_send.shoot_rate = 16;
+    shoot_cmd_send.shoot_rate = ContinuousFireRateHz();
 
     // VarScope 桥接: 摇杆/拨轮原始值(中位残留验证), rc_data 由 RemoteControlInit 赋值, 进入本函数前已判空
     dbg_rc_rocker_l_ = (float)rc_data[TEMP].rc.rocker_l_;
@@ -293,17 +362,6 @@ static void MouseKeySet()
     uint8_t key_count;
     float keyboard_speed;
 
-    // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?7
-    if (switch_is_down(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[下],底盘跟随云台
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[中],底盘和云台分离,底盘保持不转动
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
-    }
     gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
 
@@ -407,7 +465,7 @@ static void MouseKeySet()
         shoot_cmd_send.shoot_mode = SHOOT_ON;
         shoot_cmd_send.friction_mode = FRICTION_ON;
         shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        shoot_cmd_send.shoot_rate = 8;
+        shoot_cmd_send.shoot_rate = ContinuousFireRateHz();
         keyboard_shoot_fire_active = 1;
     }
     else
@@ -427,73 +485,137 @@ static void MouseKeySet()
  *        (绝对角 + INS 会双倍偏). 符号仍在消费口取反(见 VISION_YAW_SIGN).
  *        yaw 得到云台绝对目标后经 CAN1 0x350 发底盘板执行(底盘 yaw 环跟随该角度);
  *        pitch 云台板本地闭环(经 gimbal_cmd_send.pitch 送至云台角度环).
- *        gimbal_mode 仅由右开关决定(GYRO/FREE), 视觉 mode 仅由左开关[中]门控, 两路不可混淆.
+ *        外部视觉PVA的坐标合同固定为世界系。右开关仍可决定底盘行为和是否使能，
+ *        但不得选择或改变视觉PVA的坐标系；关节系仅供遥控器/本地调试输入使用。
  */
+/* The 1 kHz gimbal task owns PVA consumption. This task only mirrors
+ * legacy diagnostic fields and retains the approved SP firing compatibility. */
 static void VisionAimSet(void)
 {
-    const SP_VisionToGimbal_t *rx_sp = SPProtocolGetRecv();
+    SP_VisionToGimbal_t sp;
+    uint64_t epoch;
+    const uint32_t generation=SPProtocolSnapshot(&sp,&epoch);
+    const uint32_t age=(uint32_t)DWT_GetTimeline_us()-(uint32_t)epoch;
+    const uint8_t fresh=generation && age<GIMBAL_EXTERNAL_COMMAND_TIMEOUT_US;
+    gimbal_cmd_send.yaw_vel=gimbal_cmd_send.yaw_acc=0;
+    gimbal_cmd_send.pitch_vel=gimbal_cmd_send.pitch_acc=0;
+    shoot_cmd_send.shoot_mode=SHOOT_OFF;
+    shoot_cmd_send.friction_mode=FRICTION_OFF;
+    shoot_cmd_send.load_mode=LOAD_STOP;
+    if(fresh && generation!=fire_request_last_generation) {
+        if(sp.mode==2U && fire_request_last_sp_mode!=2U)
+            ++fire_request_sequence;
+        fire_request_last_sp_mode=sp.mode;
+        fire_request_last_generation=generation;
+    }
+    shoot_cmd_send.fire_request_sequence=fire_request_sequence;
+    dbg_shoot_gate_error_rad=NAN;
+    dbg_shoot_gate_armed=ShootGateArmed(rc_data[TEMP].rc.switch_left,
+                                       rc_data[TEMP].rc.switch_right);
+    dbg_shoot_gate_aligned=0;
+    dbg_shoot_gate_generation_match=0;
 
-    // 掉帧/从未收到有效帧/视觉离线(Daemon 25ms 未喂狗)时云台保持上一周期目标, 掉帧不导致跳变;
-    // 射击侧: 立即停止拨弹(load_mode=LOAD_STOP), 杜绝旧连发指令残留导致无差别出弹;
-    // 摩擦轮保留当前状态(开火中掉线则继续预转, 不发射弹丸, 视觉重连后可立即出弹;
-    // 若本就未开火则维持关闭), 兼顾安全与响应速度.
-    if (rx_sp == NULL || !SPProtocolIsOnline())
-    {
-        // 非视觉分支: 清零速度/加速度前馈防残留注入
-        gimbal_cmd_send.yaw_vel = 0.0f;
-        gimbal_cmd_send.yaw_acc = 0.0f;
-        shoot_cmd_send.load_mode = LOAD_STOP;
+    /* Left-middle + right-middle is the no-feed pre-spin position.  Moving
+     * only the right switch down must start feeding with wheels already at
+     * speed; starting the loader and both wheels together launches the first
+     * rounds while one wheel is still accelerating. */
+    const uint8_t friction_prearmed =
+        rc_data[TEMP].rc.switch_left == SHOOT_GATE_ARMED_LEFT_SWITCH &&
+        (switch_is_mid(rc_data[TEMP].rc.switch_right) || dbg_shoot_gate_armed);
+    if(friction_prearmed) {
+        shoot_cmd_send.shoot_mode=SHOOT_ON;
+        shoot_cmd_send.friction_mode=FRICTION_ON;
+        shoot_cmd_send.bullet_speed=(Bullet_Speed_e)SHOOT_GATE_BULLET_SPEED_M_S;
+    }
+    /* Temporary field-debug contract.  Keep this before every SP-dependent
+     * early return: left-middle/right-down must feed at 8 Hz even when the
+     * upper computer is absent, stale, or publishing a non-fire mode. */
+    if(dbg_shoot_gate_armed && REMOTE_ONLY_DEBUG_CONTINUOUS_FIRE &&
+       CONTINUOUS_FIRE_EXECUTION_ENABLED) {
+        shoot_cmd_send.shoot_mode=SHOOT_ON;
+        shoot_cmd_send.friction_mode=FRICTION_ON;
+        shoot_cmd_send.load_mode=LOAD_BURSTFIRE;
+        shoot_cmd_send.shoot_rate=ContinuousFireRateHz();
+        shoot_cmd_send.bullet_speed=(Bullet_Speed_e)SHOOT_GATE_BULLET_SPEED_M_S;
+    }
+
+    /* Bench-only pitch tuning frames. They update controller parameters but
+     * never become a motion reference and can never request firing. Keeping
+     * the three modes explicit prevents an unsupported mode from accidentally
+     * entering the production motion path. */
+    if(fresh && sp.mode==126U) {
+        PitchLqiSetPrimaryParams(sp.yaw,sp.yaw_vel,sp.yaw_acc,
+                                 sp.pitch,sp.pitch_vel,sp.pitch_acc);
+        vision_yaw_target_valid=0;
+        return;
+    }
+    if(fresh && sp.mode==125U) {
+        PitchLqiSetFeedforwardParams(sp.yaw,sp.yaw_vel,sp.yaw_acc,
+                                     sp.pitch,sp.pitch_vel,sp.pitch_acc);
+        vision_yaw_target_valid=0;
+        return;
+    }
+    if(fresh && sp.mode==124U) {
+        PitchLqiSetLowSpeedParams(sp.yaw,sp.yaw_vel,sp.yaw_acc,
+                                  sp.pitch,sp.pitch_vel,sp.pitch_acc);
+        vision_yaw_target_valid=0;
+        return;
+    }
+    if(fresh && sp.mode==123U) {
+        PitchLqiSetLoadMap01(sp.yaw,sp.yaw_vel,sp.yaw_acc,
+                             sp.pitch,sp.pitch_vel,sp.pitch_acc);
+        vision_yaw_target_valid=0;
+        return;
+    }
+    if(fresh && sp.mode==122U) {
+        PitchLqiSetLoadMap2(sp.yaw,sp.yaw_vel,sp.yaw_acc,
+                            sp.pitch,sp.pitch_vel,sp.pitch_acc);
+        vision_yaw_target_valid=0;
         return;
     }
 
-    // mode==0(视觉不控制): 云台保持上一周期目标, 射击侧不动(保持当前状态)
-    if (rx_sp->mode == 0)
-    {
-        // 非视觉分支: 清零速度/加速度前馈防残留注入
-        gimbal_cmd_send.yaw_vel = 0.0f;
-        gimbal_cmd_send.yaw_acc = 0.0f;
-        return;
+    vision_yaw_target_valid=fresh && (sp.mode==1 || sp.mode==2 || sp.mode==3);
+    if(!vision_yaw_target_valid)return;
+    gimbal_cmd_send.yaw=-sp.yaw*RAD_2_DEGREE;
+    gimbal_cmd_send.pitch=-sp.pitch*RAD_2_DEGREE;
+    gimbal_cmd_send.yaw_vel=-sp.yaw_vel*RAD_2_DEGREE;
+    gimbal_cmd_send.yaw_acc=-sp.yaw_acc;
+    gimbal_cmd_send.pitch_vel=-sp.pitch_vel;
+    gimbal_cmd_send.pitch_acc=-sp.pitch_acc;
+    gimbal_cmd_send.pva_generation=generation;
+    gimbal_cmd_send.pva_rx_time_us=epoch;
+    vision_yaw_target_deg=dbg_vision_yaw_cmd=gimbal_cmd_send.yaw;
+    dbg_vision_pitch=sp.pitch;dbg_vision_pitch_cmd=gimbal_cmd_send.pitch;
+    /* The upper computer proposes PVA; the 1 kHz gimbal controller owns the
+     * exact expanded reference and IMU-derived actual direction.  Fire only
+     * after that same SP generation has reached the controller and the 2-D
+     * angular error matches Tongji's FeedbackFireGate definition. */
+    uint32_t tracked_generation=0;
+    float yaw_error=0.0f,pitch_error=0.0f;
+    if(dbg_shoot_gate_armed &&
+       GimbalGetWorldAimError(&tracked_generation,&yaw_error,&pitch_error)) {
+        dbg_shoot_gate_error_rad=ShootGateAlignmentError(yaw_error,pitch_error);
+        dbg_shoot_gate_generation_match=tracked_generation==generation;
+        dbg_shoot_gate_aligned=ShootGateMayFeed(
+            dbg_shoot_gate_armed,sp.mode==2U,
+            SHOOT_GATE_ALIGNMENT_ENABLED,
+            dbg_shoot_gate_generation_match,yaw_error,pitch_error);
     }
-
-    // mode==1(控制云台不开火) / mode==2(控制云台且开火): 云台均跟随视觉目标.
-    // 开火完全由上位机(视觉端) mode 决定, 不再由遥控器拨轮触发:
-    //   mode==1: 云台跟随 + 显式停射击(摩擦轮/拨弹全关);
-    //   mode==2: 云台跟随 + 开火(摩擦轮预转 + 拨弹连发, 射频 8 发/s);
-    //   拨轮 dial 不再参与本分支(开火权移交上位机), 急停仍由 EmergencyHandler 保留.
-    // yaw方向符号只在消费口取反(陀螺仪yaw坐标与视觉坐标系相反)
-    // pitch方向符号同样在消费口取反(实车验证: 装甲板在下但pitch上转, 命令方向反, 按 yaw 同法取反)
-    static const float VISION_YAW_SIGN = -1.0f;
-    static const float VISION_PITCH_SIGN = -1.0f;
-
-    // yaw: 绝对目标(rad -> deg)直接下发, 由底盘板执行; 视觉已含当前姿态融合, 不再叠 INS
-    gimbal_cmd_send.yaw = VISION_YAW_SIGN * rx_sp->yaw * RAD_2_DEGREE;
-    dbg_vision_yaw_cmd = VISION_YAW_SIGN * rx_sp->yaw * RAD_2_DEGREE; // VarScope: 视觉SP下发yaw命令(deg)
-    // yaw 速度前馈: 视觉下发(rad/s) -> deg/s(与底盘速度环反馈 yaw_gyro 同域), 经 0x350 透传底盘
-    gimbal_cmd_send.yaw_vel = VISION_YAW_SIGN * rx_sp->yaw_vel * RAD_2_DEGREE;
-    // yaw 加速度前馈: 视觉下发(rad/s^2) 原样透传, 经 0x350 送底盘电流前馈(K_ACC_YAW 待标定)
-    gimbal_cmd_send.yaw_acc = VISION_YAW_SIGN * rx_sp->yaw_acc;
-    // pitch: 绝对目标(rad -> deg)直接下发, 送云台角度环闭环; 不再叠 INS.Pitch
-    //        软件限幅由云台 app(gyro_fdb PITCH)统一处理; 方向按实车验证取反
-    gimbal_cmd_send.pitch = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;
-    dbg_vision_pitch = rx_sp->pitch;                                                       // VarScope: 视觉SP下发pitch原始值(rad)
-    dbg_vision_pitch_cmd = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;                // VarScope: 视觉SP下发pitch命令(deg)
-
-    // 开火与否由上机位 mode 决定:
-    if (rx_sp->mode == 2)
-    {
-        // 视觉端已判定可开火(tracking 且 plan.fire): 摩擦轮预转 + 拨弹连发
-        shoot_cmd_send.shoot_mode = SHOOT_ON;
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        shoot_cmd_send.shoot_rate = 8;
-        shoot_cmd_send.bullet_speed = SMALL_AMU_30; // 自瞄固定 18m/s 弹速档(摩擦轮 FRICTION_SPEED_REF_18 = 20000 deg/s)
+    /* With the optional MCU alignment gate disabled, preserve the original
+     * mode=2 burst semantics even before a local error sample is available. */
+    if(dbg_shoot_gate_armed && sp.mode==2U && !SHOOT_GATE_ALIGNMENT_ENABLED)
+        dbg_shoot_gate_aligned=1;
+    if(dbg_shoot_gate_aligned && SINGLE_SHOT_EXECUTION_ENABLED) {
+        shoot_cmd_send.load_mode=LOAD_1_BULLET;
     }
-    else
-    {
-        // mode==1: 云台跟随但显式停射击, 杜绝旧指令残留连发
-        shoot_cmd_send.shoot_mode = SHOOT_OFF;
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        shoot_cmd_send.load_mode = LOAD_STOP;
+    /* Mode 3 is a refreshed level, not a sequence-counted pulse.  Motion may
+     * retain the last reference longer, but feeding stops unless a complete
+     * SP frame has refreshed the level within 30 ms. */
+    if(dbg_shoot_gate_armed && sp.mode==3U &&
+       generation && age<CONTINUOUS_FIRE_COMMAND_TIMEOUT_US &&
+       CONTINUOUS_FIRE_EXECUTION_ENABLED) {
+        shoot_cmd_send.load_mode=LOAD_BURSTFIRE;
+        shoot_cmd_send.shoot_rate=ContinuousFireRateHz();
     }
 }
 
@@ -506,8 +628,12 @@ static void VisionAimSet(void)
  */
 static void EmergencyHandler()
 {
-    // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
-    if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
+    /* Emergency stop is a level, never a latched state.  The former
+     * `robot_state == ROBOT_STOP` condition made one transient dial sample
+     * suppress every later friction/load command until the right switch was
+     * moved through UP.  That conflicts with the right-middle pre-spin /
+     * right-down continuous-fire contract. */
+    if (rc_data[TEMP].rc.dial > 300)
     {
         robot_state = ROBOT_STOP;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
@@ -515,69 +641,153 @@ static void EmergencyHandler()
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
-        LOGERROR("[CMD] emergency stop!");
     }
-    // 遥控器右侧开关为[上],恢复正常运行
-    if (switch_is_up(rc_data[TEMP].rc.switch_right))
+    else
     {
         robot_state = ROBOT_READY;
-        if (!switch_is_up(rc_data[TEMP].rc.switch_left))
-            shoot_cmd_send.shoot_mode = SHOOT_ON;
-        LOGINFO("[CMD] reinstate, robot ready");
+    }
+    if(gimbal_cmd_send.gimbal_mode==GIMBAL_ZERO_FORCE) {
+        shoot_cmd_send.shoot_mode=SHOOT_OFF;
+        shoot_cmd_send.friction_mode=FRICTION_OFF;
+        shoot_cmd_send.load_mode=LOAD_STOP;
     }
 }
-
-#ifdef GIMBAL_BOARD
-/**
- * @brief 遥控原始值转发: 帧格式与 CANComm 协议完全一致(head+datalen+data+crc8(data)+tail),
- *        底盘板 CANComm(0x352) 可直接解包; 12 字节数据 + 4 字节帧头 = 16 字节, 分 2 包 8 字节发送
- */
-static void RcTransSend(void)
-{
-    static uint8_t raw[sizeof(RC_Trans_Data_s) + CAN_COMM_OFFSET_BYTES];
-    static uint8_t crc8;
-    static uint8_t send_len;
-
-    raw[0] = CAN_COMM_HEADER;
-    raw[1] = sizeof(RC_Trans_Data_s);
-    memcpy(raw + 2, &rc_trans_send, sizeof(RC_Trans_Data_s));
-    crc8 = crc_8((uint8_t *)&rc_trans_send, sizeof(RC_Trans_Data_s));
-    raw[2 + sizeof(RC_Trans_Data_s)] = crc8;
-    raw[sizeof(RC_Trans_Data_s) + CAN_COMM_OFFSET_BYTES - 1] = CAN_COMM_TAIL;
-
-    for (size_t i = 0; i < sizeof(RC_Trans_Data_s) + CAN_COMM_OFFSET_BYTES; i += 8)
-    {
-        send_len = sizeof(RC_Trans_Data_s) + CAN_COMM_OFFSET_BYTES - i >= 8 ? 8 : sizeof(RC_Trans_Data_s) + CAN_COMM_OFFSET_BYTES - i;
-        CANSetDLC(rc_can_tx, send_len);
-        memcpy(rc_can_tx->tx_buff, raw + i, send_len);
-        CANTransmit(rc_can_tx, 1);
-    }
-}
-#endif
 
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
+/* A chassis restart/feedback outage invalidates the manual hold origin.
+ * Resynchronize once on fresh feedback; external PVA remains untouched. */
+static void SyncManualJointReference(uint8_t source_changed,uint8_t from_zero,
+                                     uint8_t mode_changed)
+{
+    static uint8_t was_ready;
+    float yaw=0,pitch=0;
+    uint8_t ready=0;
+    if(source_changed || from_zero || mode_changed)gimbal_cmd_send.manual_origin_ready=0;
+    if(!switch_is_mid(rc_data[TEMP].rc.switch_left)) {
+        if(gimbal_cmd_send.gimbal_mode==GIMBAL_FREE_MODE)
+            ready=GimbalGetJointPose(&yaw,&pitch);
+        else if(gimbal_cmd_send.gimbal_mode==GIMBAL_GYRO_MODE) {
+            float q[4],yv,pv;
+            ready=GimbalGetWorldFeedback(q,&yaw,&yv,&pitch,&pv,0);
+        }
+    }
+    if(ready && (source_changed || from_zero || mode_changed || !was_ready)) {
+        gimbal_cmd_send.yaw=-yaw*RAD_2_DEGREE;
+        gimbal_cmd_send.pitch=pitch*RAD_2_DEGREE;
+        gimbal_cmd_send.yaw_vel=gimbal_cmd_send.yaw_acc=0;
+        gimbal_cmd_send.pitch_vel=gimbal_cmd_send.pitch_acc=0;
+        gimbal_cmd_send.manual_origin_ready=1;
+    }
+    was_ready=ready;
+}
+
 void RobotCMDTask()
 {
+    RemoteControlSnapshot(&rc_snapshot[TEMP]);
+    chassis_cmd_send.vx=chassis_cmd_send.vy=0;
    // BMI088Acquire(bmi088_test,&bmi088_data) ;
     // 从其他应用获取回传数据
 #ifdef ONE_BOARD
     SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
 #endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
-    chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
+    /* No unused heat/color/bullet-speed telemetry on the inter-board link. */
 #endif // GIMBAL_BOARD
-    SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
+    // 右开关决定底盘行为和是否使能；它只在人工输入时选择反馈模式。
+    // 左中视觉输入始终是世界系，右开关不得重新解释外部PVA。
+    // 原实现把这段逻辑放在手动/键鼠分支内，导致上电即处于视觉挡时永远保持零力。
+    if (!INS.ready)
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    }
+    else if (switch_is_down(rc_data[TEMP].rc.switch_right))
+    {
+        /* Independent chassis spin has been removed. Right-down keeps the
+         * gimbal world loop but cannot request a chassis angular velocity. */
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.wz = 0.0f;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    }
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_right) ||
+             (switch_is_mid(rc_data[TEMP].rc.switch_left) &&
+              switch_is_up(rc_data[TEMP].rc.switch_right)))
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        /* Manual control uses the same IMU/world feedback in both enabled
+         * right-switch positions. Joint/encoder feedback is not selectable.
+         * In visual mode only, right-up is an energy-saving aim position:
+         * keep the exact same world-PVA loop as right-middle while
+         * VisionAimSet leaves both friction wheels and the loader stopped. */
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    }
+    else
+    {
+        /* Right switch up is the explicit no-control position.  Leaving this
+         * branch unwritten retained the previous mode, so a later SP frame
+         * could re-enable both axes after the operator selected no control. */
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    }
+    /* A source change must start at measured pose.  Otherwise visual-off to
+     * manual re-enables the loop with a stale target and creates a yaw step. */
+    const uint8_t left_switch=rc_data[TEMP].rc.switch_left;
+    const uint8_t source_changed=left_switch!=previous_left_switch;
+    SyncManualJointReference(source_changed,
+        previous_gimbal_mode==GIMBAL_ZERO_FORCE && gimbal_cmd_send.gimbal_mode!=GIMBAL_ZERO_FORCE,
+        previous_gimbal_mode!=gimbal_cmd_send.gimbal_mode);
+    if(source_changed && switch_is_down(left_switch)) {
+        manual_yaw_velocity_deg_s=0.0f;
+        manual_pva_subtick=0U;
+    }
+    previous_left_switch=left_switch;
+
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试/键鼠/视觉
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
+    {
+        vision_yaw_target_valid = 0; // 非视觉模式: 视觉目标无效, gimbal 回退遥控链路
         RemoteControlSet();
+    }
     else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
+    {
+        vision_yaw_target_valid = 0; // 非视觉模式: 视觉目标无效, gimbal 回退遥控链路
         MouseKeySet();
-    else // 遥控器左侧开关状态为[中],视觉自瞄(触发源=左[中], 改动清单C)
+    }
+    else if(switch_is_mid(rc_data[TEMP].rc.switch_left))
+    {
         VisionAimSet();
+        /* All three enabled visual switch positions may consume the same
+         * body-frame navigation command. Right-up keeps the friction wheels
+         * and loader stopped in VisionAimSet, but does not disable driving. */
+        if (chassis_cmd_send.chassis_mode != CHASSIS_ZERO_FORCE)
+        {
+            float vx, vy, wz;
+            uint32_t age_ms;
+            chassis_cmd_send.chassis_mode = CHASSIS_NAV_BODY;
+            chassis_cmd_send.vx = chassis_cmd_send.vy = chassis_cmd_send.wz = 0.0f;
+            if (SPProtocolNavigationSnapshot(&vx, &vy, &wz, &age_ms) &&
+                age_ms <= CHASSIS_NAV_TIMEOUT_MS &&
+                isfinite(vx) && isfinite(vy) && isfinite(wz))
+            {
+                LimitPlanarSpeed(&vx, &vy, CHASSIS_NAV_MAX_M_S);
+                if (wz > CHASSIS_NAV_MAX_WZ_RAD_S) wz = CHASSIS_NAV_MAX_WZ_RAD_S;
+                if (wz < -CHASSIS_NAV_MAX_WZ_RAD_S) wz = -CHASSIS_NAV_MAX_WZ_RAD_S;
+                chassis_cmd_send.vx = vx * 1000.0f;
+                chassis_cmd_send.vy = vy * 1000.0f;
+                chassis_cmd_send.wz = wz * RAD_2_DEGREE;
+                chassis_cmd_send.offset_angle = 0.0f;
+            }
+        }
+    }
+    else vision_yaw_target_valid=0;
+    if(!switch_is_down(rc_data[TEMP].rc.switch_left)) {
+        manual_yaw_velocity_deg_s=0.0f;
+        manual_pva_subtick=0U;
+    }
 
 #if YAW_STEP_TEST_ENABLE
     YawStepTestSet(switch_is_up(rc_data[TEMP].rc.switch_left));
@@ -587,16 +797,29 @@ void RobotCMDTask()
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
+    /* Keep keyboard and manual paths inside the same commissioning envelope;
+     * a mode switch cannot carry an excessive old translational command. */
+    if (chassis_cmd_send.chassis_mode == CHASSIS_NO_FOLLOW)
+        LimitPlanarSpeed(&chassis_cmd_send.vx, &chassis_cmd_send.vy,
+                         CHASSIS_MANUAL_MAX_MM_S);
+
+    previous_gimbal_mode = gimbal_cmd_send.gimbal_mode;
+
     // VarScope: 实际写入云台的 yaw 目标(deg), 每周期末端锁存最终值
     dbg_gimbal_yaw_ref = -gimbal_cmd_send.yaw;
 
-    // SP 协议上报模式仅由左开关[中]门控(视觉mode); 云台 gimbal_mode 由右开关决定, 两路不可混淆
-    SPProtocolSetMode(switch_is_mid(rc_data[TEMP].rc.switch_left) ? 1 : 0);
+    /* Feedback mode is a lower-controller readiness state, not merely the
+     * selected input source.  The host uses mode=0 to stop advancing its ideal
+     * trajectory and reinitializes from measured feedback after mode=1
+     * returns.  Reporting 1 while the right switch selected zero-force made
+     * the two sides disagree about whether the PVA was actually executed. */
+    SPProtocolSetMode(switch_is_mid(rc_data[TEMP].rc.switch_left) &&
+                      gimbal_cmd_send.gimbal_mode!=GIMBAL_ZERO_FORCE ? 1U : 0U);
     // 弹速上报: 裁判系统已反馈真实弹速(>0.5 m/s)时上报真实值, 否则维持占位 15
     if (dbg_bullet_speed > 0.5f)
-        SPProtocolSetBullet(dbg_bullet_speed, 0);
+        SPProtocolSetBullet(dbg_bullet_speed, ShootEstimatedReleaseCount());
     else
-        SPProtocolSetBullet(15.0f, 0);
+        SPProtocolSetBullet(15.0f, ShootEstimatedReleaseCount());
 
     // 设置视觉发送数据,还需增加加速度和角速度数据
     // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)
@@ -607,18 +830,20 @@ void RobotCMDTask()
     PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);
 #endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
-    CANCommSend(cmd_can_comm, (void *)&chassis_cmd_send);
+    const ChassisDrivePacket drive={chassis_cmd_send.vx*.001f,chassis_cmd_send.vy*.001f,
+        chassis_cmd_send.wz*DEGREE_2_RAD,chassis_cmd_send.offset_angle*DEGREE_2_RAD,
+        chassis_cmd_send.chassis_mode};
+    SPProtocolSetManualDriveDiagnostic(
+        rc_data[TEMP].rc.rocker_r_, rc_data[TEMP].rc.rocker_r1,
+        (int16_t)chassis_cmd_send.vx, (int16_t)chassis_cmd_send.vy,
+        rc_data[TEMP].rc.switch_left, rc_data[TEMP].rc.switch_right,
+        (uint8_t)chassis_cmd_send.chassis_mode);
+    CANCommSend(cmd_can_comm,(uint8_t *)&drive);
 
     // 遥控原始值转发: 串口回调持续刷新 rc_data[TEMP].rc.*, 每周期打包经 0x352 发底盘板供 dbg_rc_* 观测
-    rc_trans_send.rocker_l_ = rc_data[TEMP].rc.rocker_l_;
-    rc_trans_send.rocker_l1 = rc_data[TEMP].rc.rocker_l1;
-    rc_trans_send.rocker_r_ = rc_data[TEMP].rc.rocker_r_;
-    rc_trans_send.rocker_r1 = rc_data[TEMP].rc.rocker_r1;
-    rc_trans_send.dial      = rc_data[TEMP].rc.dial;
-    rc_trans_send.switch_left  = rc_data[TEMP].rc.switch_left;
-    rc_trans_send.switch_right = rc_data[TEMP].rc.switch_right;
-    RcTransSend();
+
 #endif // GIMBAL_BOARD
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
+    gimbal_cmd_send.external_pva=switch_is_mid(rc_data[TEMP].rc.switch_left);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
 }

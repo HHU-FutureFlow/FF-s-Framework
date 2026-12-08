@@ -32,32 +32,7 @@
 #define BMI088_GYRO_125_SEN 0.000066579027251980956150958662738366f
 
 // ���ֶ��޸�
-#if INFANTRY_ID == 0
-#define GxOFFSET 0.00247530174f
-#define GyOFFSET 0.000393082853f
-#define GzOFFSET 0.000393082853f
-#define gNORM 9.69293118f
-#elif INFANTRY_ID == 1
-#define GxOFFSET 0.0007222f
-#define GyOFFSET -0.001786f
-#define GzOFFSET 0.0004346f
-#define gNORM 9.876785f
-#elif INFANTRY_ID == 2
-#define GxOFFSET 0.0007222f
-#define GyOFFSET -0.001786f
-#define GzOFFSET 0.0004346f
-#define gNORM 9.876785f
-#elif INFANTRY_ID == 3
-#define GxOFFSET 0.00270364084f
-#define GyOFFSET -0.000532632112f
-#define GzOFFSET 0.00478090625f
-#define gNORM 9.73574924f
-#elif INFANTRY_ID == 4
-#define GxOFFSET 0.0007222f
-#define GyOFFSET -0.001786f
-#define GzOFFSET 0.0004346f
-#define gNORM 9.876785f
-#endif
+#include "imu_calibration_config.h"
 
 /* IMU数据结构体 */
 typedef struct

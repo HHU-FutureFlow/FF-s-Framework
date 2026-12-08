@@ -10,6 +10,7 @@
 
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
+static volatile uint32_t rc_generation;
 static uint8_t rc_init_flag = 0; // 遥控器初始化标志位
 
 // 遥控器拥有的串口实例,因为遥控器是单例,所以这里只有一个,就不封装了
@@ -22,9 +23,10 @@ static DaemonInstance *rc_daemon_instance;
  */
 static void RectifyRCjoystick()
 {
+    int16_t *channels[]={&rc_ctrl[TEMP].rc.rocker_l_,&rc_ctrl[TEMP].rc.rocker_l1,
+        &rc_ctrl[TEMP].rc.rocker_r_,&rc_ctrl[TEMP].rc.rocker_r1,&rc_ctrl[TEMP].rc.dial};
     for (uint8_t i = 0; i < 5; ++i)
-        if (abs(*(&rc_ctrl[TEMP].rc.rocker_l_ + i)) > 660)
-            *(&rc_ctrl[TEMP].rc.rocker_l_ + i) = 0;
+        if (abs(*channels[i]) > 660)*channels[i] = 0;
 }
 
 /**
@@ -32,18 +34,32 @@ static void RectifyRCjoystick()
  *
  * @param sbus_buf 接收buffer
  */
-static void sbus_to_rc(const uint8_t *sbus_buf)
+static uint8_t sbus_to_rc(const uint8_t *sbus_buf)
 {
+    RC_ctrl_t previous = rc_ctrl[TEMP];
     // 摇杆,直接解算时减去偏置
     rc_ctrl[TEMP].rc.rocker_r_ = ((sbus_buf[0] | (sbus_buf[1] << 8)) & 0x07ff) - RC_CH_VALUE_OFFSET;                              //!< Channel 0
     rc_ctrl[TEMP].rc.rocker_r1 = (((sbus_buf[1] >> 3) | (sbus_buf[2] << 5)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 1
     rc_ctrl[TEMP].rc.rocker_l_ = (((sbus_buf[2] >> 6) | (sbus_buf[3] << 2) | (sbus_buf[4] << 10)) & 0x07ff) - RC_CH_VALUE_OFFSET; //!< Channel 2
     rc_ctrl[TEMP].rc.rocker_l1 = (((sbus_buf[4] >> 1) | (sbus_buf[5] << 7)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 3
     rc_ctrl[TEMP].rc.dial = ((sbus_buf[16] | (sbus_buf[17] << 8)) & 0x07FF) - RC_CH_VALUE_OFFSET;                                 // 左侧拨轮
+    rc_ctrl[TEMP].rc.switch_right = ((sbus_buf[5] >> 4) & 0x0003);
+    rc_ctrl[TEMP].rc.switch_left = ((sbus_buf[5] >> 6) & 0x0003);
+
+    // DBUS没有CRC。板子复位时DMA可能从一帧中间开始，因此必须先用协议范围
+    // 拒绝错位的18字节片段；无效片段不能更新状态，也不能给离线守护器喂狗。
+    if (abs(rc_ctrl[TEMP].rc.rocker_l_) > 700 ||
+        abs(rc_ctrl[TEMP].rc.rocker_l1) > 700 ||
+        abs(rc_ctrl[TEMP].rc.rocker_r_) > 700 ||
+        abs(rc_ctrl[TEMP].rc.rocker_r1) > 700 ||
+        abs(rc_ctrl[TEMP].rc.dial) > 700 ||
+        rc_ctrl[TEMP].rc.switch_left < 1 || rc_ctrl[TEMP].rc.switch_left > 3 ||
+        rc_ctrl[TEMP].rc.switch_right < 1 || rc_ctrl[TEMP].rc.switch_right > 3)
+    {
+        rc_ctrl[TEMP] = previous;
+        return 0;
+    }
     RectifyRCjoystick();
-    // 开关,0左1右
-    rc_ctrl[TEMP].rc.switch_right = ((sbus_buf[5] >> 4) & 0x0003);     //!< Switch right
-    rc_ctrl[TEMP].rc.switch_left = ((sbus_buf[5] >> 4) & 0x000C) >> 2; //!< Switch left
 
     // 鼠标解析
     rc_ctrl[TEMP].mouse.x = -(sbus_buf[6] | (sbus_buf[7] << 8)); //!< Mouse X axis
@@ -52,7 +68,7 @@ static void sbus_to_rc(const uint8_t *sbus_buf)
     rc_ctrl[TEMP].mouse.press_r = sbus_buf[13];                 //!< Mouse Right Is Press ?
 
     //  位域的按键值解算,直接memcpy即可,注意小端低字节在前,即lsb在第一位,msb在最后
-    *(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS] = (uint16_t)(sbus_buf[14] | (sbus_buf[15] << 8));
+    rc_ctrl[TEMP].key[KEY_PRESS].keys = (uint16_t)(sbus_buf[14] | (sbus_buf[15] << 8));
     if (rc_ctrl[TEMP].key[KEY_PRESS].ctrl) // ctrl键按下
         rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL] = rc_ctrl[TEMP].key[KEY_PRESS];
     else
@@ -85,6 +101,8 @@ static void sbus_to_rc(const uint8_t *sbus_buf)
     }
 
     memcpy(&rc_ctrl[LAST], &rc_ctrl[TEMP], sizeof(RC_ctrl_t)); // 保存上一次的数据,用于按键持续按下和切换的判断
+    __DMB();rc_generation++;
+    return 1;
 }
 
 /**
@@ -93,8 +111,9 @@ static void sbus_to_rc(const uint8_t *sbus_buf)
  */
 static void RemoteControlRxCallback()
 {
-    DaemonReload(rc_daemon_instance);         // 先喂狗
-    sbus_to_rc(rc_usart_instance->recv_buff); // 进行协议解析
+    if (rc_usart_instance->received_size==REMOTE_CONTROL_FRAME_SIZE &&
+        sbus_to_rc(rc_usart_instance->recv_buff))
+        DaemonReload(rc_daemon_instance);
 }
 
 /**
@@ -103,7 +122,8 @@ static void RemoteControlRxCallback()
  */
 static void RCLostCallback(void *id)
 {
-    memset(rc_ctrl, 0, sizeof(rc_ctrl)); // 清空遥控器数据
+    /* Do not clear an ISR-owned buffer from this task: valid RX may preempt.
+     * The snapshot API retains the selected mode during an outage. */
     USARTServiceInit(rc_usart_instance); // 尝试重新启动接收
     LOGWARNING("[rc] remote control lost");
 }
@@ -133,4 +153,19 @@ uint8_t RemoteControlIsOnline()
     if (rc_init_flag)
         return DaemonIsOnline(rc_daemon_instance);
     return 0;
+}
+
+uint8_t RemoteControlSnapshot(RC_ctrl_t *out)
+{
+    uint32_t generation;
+    do {
+        generation=rc_generation;__DMB();*out=rc_ctrl[TEMP];__DMB();
+    } while(generation!=rc_generation);
+    if(!RemoteControlIsOnline()) {
+        const uint8_t left=out->rc.switch_left,right=out->rc.switch_right;
+        memset(out,0,sizeof(*out));
+        out->rc.switch_left=left;out->rc.switch_right=right;
+        return 0;
+    }
+    return 1;
 }

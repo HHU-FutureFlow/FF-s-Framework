@@ -1,3 +1,5 @@
+#include "FreeRTOS.h"
+#include "task.h"
 #include "message_center.h"
 #include "stdlib.h"
 #include "string.h"
@@ -83,19 +85,23 @@ Subscriber_t *SubRegister(char *name, uint8_t data_len)
 /* 如果队列为空,会返回0;成功获取数据,返回1;后续可以做更多的修改,比如剩余消息数目等 */
 uint8_t SubGetMessage(Subscriber_t *sub, void *data_ptr)
 {
+    vTaskSuspendAll();
     if (sub->temp_size == 0)
     {
+        xTaskResumeAll();
         return 0;
     }
     memcpy(data_ptr, sub->queue[sub->front_idx], sub->data_len);
-    sub->front_idx = (sub->front_idx++) % QUEUE_SIZE; // 队列头索引增加
+    sub->front_idx = (sub->front_idx + 1) % QUEUE_SIZE; // 队列头索引增加
     sub->temp_size--;                                 // pop一个数据,长度减1
+    xTaskResumeAll();
     return 1;
 }
 
 uint8_t PubPushMessage(Publisher_t *pub, void *data_ptr)
 {
-    static Subscriber_t *iter;
+    vTaskSuspendAll();
+    Subscriber_t *iter;
     iter = pub->first_subs; // iter作为订阅者指针,遍历订阅该话题的所有订阅者;如果为空说明遍历结束
     // 遍历订阅了当前话题的所有订阅者,依次填入最新消息
     while (iter)
@@ -113,5 +119,6 @@ uint8_t PubPushMessage(Publisher_t *pub, void *data_ptr)
 
         iter = iter->next_subs_queue; // 访问下一个订阅者
     }
+    xTaskResumeAll();
     return 1;
 }

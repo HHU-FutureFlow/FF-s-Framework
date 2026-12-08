@@ -1,0 +1,39 @@
+model_status: VERIFIED_FULL_RANGE_STATIC_LOAD_20261126
+units: legacy current fields are GM6020 voltage command codes, not amperes
+defaults:
+  k_theta_current_per_rad: 480000.0
+  k_omega_current_per_rad_s: 10800.0
+  k_i_current_per_rad_s: 960000.0
+  integral_limit_rad_s: 0.2
+  integral_output_limit_current: 6000.0
+  k_alpha_current_per_rad_s2: 0.0
+  gravity_sin_current: -18439.228515625
+  gravity_cos_current: 4700.26025390625
+  gravity_bias_current: 0.0
+  friction_up_current: 4525.00439453125
+  friction_down_current: -4525.00439453125
+  static_friction_up_current: 4525.00439453125
+  static_friction_down_current: -4525.00439453125
+  stribeck_velocity_rad_s: 0.2
+  friction_intent_gain: 18.0
+  direction_blend_rad_s: 0.1
+  output_limit_current: 16000.0
+  output_slew_current_per_s: 0.0
+  eso_b0_rad_s2_per_current: 0.0
+  eso_bandwidth_rad_s: 0.0
+  eso_comp_gain: 0.0
+  eso_limit_current: 0.0
+  actuator_delay_s: 0.0
+  # Three-knot load map indexed by measured world pitch. Values were fitted
+  # from bidirectional static holds and accepted on two complete real-PVA
+  # curves; feedback gains were not fitted to either trajectory.
+  load_map_count: 3.0
+  load_map_theta0_rad: 0.004396598786115646
+  load_map_up0_current: -7997.4921875
+  load_map_down0_current: -10353.800059807048
+  load_map_theta1_rad: 0.04583153069291606
+  load_map_up1_current: -4456.938140373653
+  load_map_down1_current: -8204.739814231856
+  load_map_theta2_rad: 0.08726646259971647
+  load_map_up2_current: 1550.2421317034125
+  load_map_down2_current: -3223.205673852994

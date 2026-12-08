@@ -208,6 +208,9 @@ static void EstimateSpeed()
 {
 }
 
+/* Keep the one-board fallback consistent with the two-board firmware. */
+#define CHASSIS_MOTION_ENABLED 0
+
 void ChassisTask()
 {
 #ifdef ONE_BOARD
@@ -215,6 +218,24 @@ void ChassisTask()
 #endif
 #ifdef CHASSIS_BOARD
     chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
+#endif
+
+#if !CHASSIS_MOTION_ENABLED
+    chassis_cmd_recv.vx = 0.0f;
+    chassis_cmd_recv.vy = 0.0f;
+    chassis_cmd_recv.wz = 0.0f;
+#if CHASSIS_USE_N630_VESC
+    N630MotorStop(motor_lf);
+    N630MotorStop(motor_rf);
+    N630MotorStop(motor_lb);
+    N630MotorStop(motor_rb);
+#else
+    DJIMotorStop(motor_lf);
+    DJIMotorStop(motor_rf);
+    DJIMotorStop(motor_lb);
+    DJIMotorStop(motor_rb);
+#endif
+    return;
 #endif
 
     SetPowerLimit(1000000.0f);
@@ -244,10 +265,8 @@ void ChassisTask()
     case CHASSIS_FOLLOW_GIMBAL_YAW:
         chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
         break;
-    case CHASSIS_ROTATE:
-        chassis_cmd_recv.wz = 60;
-        break;
     default:
+        chassis_cmd_recv.wz = 0;
         break;
     }
 
