@@ -1,3 +1,4 @@
+#include "gimbal.h"
 /**
  ******************************************************************************
  * @file    sp_protocol.c
@@ -15,10 +16,22 @@
  */
 #include "sp_protocol.h"
 
+#include <stddef.h>
+#include <math.h>
+#include <string.h>
+
 #include "bsp_usb.h"
 #include "bsp_log.h"
 #include "daemon.h"
 #include "ins_task.h"
+#include "bsp_dwt.h"
+#include "robot_def.h"
+#include "robot_cmd.h"
+#include "stm32f4xx_hal.h"
+
+_Static_assert(sizeof(SP_VisionToGimbal_t) == 29U, "SP command frame must be 29 bytes");
+_Static_assert(sizeof(SP_GimbalToVision_t) == 43U, "SP feedback frame must be 43 bytes");
+_Static_assert(sizeof(SP_FeedbackTiming_t) == 10U, "SP timing prefix must be 10 bytes");
 
 /* ============================ CRC16(与视觉端一致) ============================ */
 /* CRC16/MODBUS 查表法: init=0xffff, 字节流小端存放, 计算范围不含 crc16 字段 */
@@ -70,6 +83,48 @@ static uint8_t SPCheckCRC16(const uint8_t *data, uint32_t len)
 static uint8_t sp_send_mode = 0;       // 上报模式
 static float sp_bullet_speed = 15.0f;  // 弹速 m/s
 static uint16_t sp_bullet_count = 0;   // 累计发弹数
+typedef struct __attribute__((packed)) {
+    int16_t rc_x, rc_y, cmd_vx_mm_s, cmd_vy_mm_s;
+    uint8_t left_switch, right_switch, drive_mode;
+} SP_ManualDriveSnapshot_t;
+static SP_ManualDriveSnapshot_t manual_drive_snapshot[2];
+static volatile uint32_t manual_drive_generation;
+
+void SPProtocolSetManualDriveDiagnostic(int16_t rc_x, int16_t rc_y,
+                                        int16_t cmd_vx_mm_s, int16_t cmd_vy_mm_s,
+                                        uint8_t left_switch, uint8_t right_switch,
+                                        uint8_t drive_mode)
+{
+    const uint32_t next = manual_drive_generation + 1U;
+    manual_drive_snapshot[next & 1U] = (SP_ManualDriveSnapshot_t){
+        rc_x, rc_y, cmd_vx_mm_s, cmd_vy_mm_s, left_switch, right_switch,
+        drive_mode};
+    __DMB();
+    manual_drive_generation = next;
+}
+
+volatile uint32_t dbg_sp_tx_ok_count;
+volatile uint32_t dbg_sp_tx_busy_count;
+volatile uint32_t dbg_sp_rx_byte_count;
+volatile uint32_t dbg_sp_rx_valid_count;
+volatile uint32_t dbg_sp_rx_crc_error_count;
+volatile uint32_t dbg_sp_rx_value_error_count;
+volatile uint32_t dbg_sp_rx_resync_count;
+volatile uint32_t dbg_sp_rx_last_valid_tick_ms;
+volatile uint64_t dbg_sp_rx_last_valid_time_us;
+/* Calibration-only RAM evidence for host-write -> complete-command-RX delay.
+ * It adds no USB/CAN traffic. Match crc16+generation against the host PVA
+ * publish trace after the run; read only after control has finished. */
+typedef struct {
+    uint32_t receive_time_us;
+    uint32_t generation;
+    uint16_t crc16;
+    uint8_t mode;
+    uint8_t reserved;
+} SP_CommandRxTrace_t;
+#define SP_COMMAND_RX_TRACE_CAPACITY 128U
+volatile SP_CommandRxTrace_t dbg_sp_command_rx_trace[SP_COMMAND_RX_TRACE_CAPACITY];
+volatile uint32_t dbg_sp_command_rx_trace_write;
 
 void SPProtocolSetMode(uint8_t mode) { sp_send_mode = mode; }
 void SPProtocolSetBullet(float speed, uint16_t count)
@@ -80,51 +135,191 @@ void SPProtocolSetBullet(float speed, uint16_t count)
 
 void SPProtocolSend(void)
 {
-    static SP_GimbalToVision_t tx;
-    tx.head[0] = 'S';
-    tx.head[1] = 'P';
-    tx.mode = sp_send_mode;
+    /* NW is optional telemetry after the ordinary TS+SP frame.  It is
+     * emitted at 50 Hz only when a fresh, valid chassis sample exists. */
+    typedef struct __attribute__((packed)) {
+        uint8_t head[2];
+        uint16_t sequence;
+        uint32_t wheel_sample_us,joint_sample_us;
+        float vx_m_s,vy_m_s,wz_rad_s,residual_m2_s2;
+        float joint_yaw_rad,joint_yaw_rate_rad_s;
+        uint8_t valid;
+        uint16_t crc16;
+    } SP_NavigationTelemetry_t;
+    _Static_assert(sizeof(SP_NavigationTelemetry_t)==39U,"navigation telemetry ABI");
+    typedef struct __attribute__((packed)) {
+        uint8_t head[2];
+        uint16_t sequence;
+        uint32_t sample_time_us;
+        SP_ManualDriveSnapshot_t drive;
+        uint16_t crc16;
+    } SP_ManualDriveTelemetry_t;
+    _Static_assert(sizeof(SP_ManualDriveTelemetry_t)==21U,"manual drive diagnostic ABI");
+    // USB CDC异步发送期间不能覆盖正在使用的缓冲区。两个缓冲交替：忙时只
+    // 重写未提交的候选缓冲，提交成功后才切换。
+    typedef struct __attribute__((packed)) {
+        SP_FeedbackTiming_t timing;
+        SP_GimbalToVision_t feedback;
+        SP_NavigationTelemetry_t navigation;
+        SP_ManualDriveTelemetry_t manual_drive;
+    } SP_TimedFeedback_t;
+    _Static_assert(sizeof(SP_TimedFeedback_t)==113U,"timed feedback transfer ABI");
+    static SP_TimedFeedback_t tx[2];
+    static uint16_t sequence;
+    static uint16_t nav_sequence;
+    static uint32_t last_nav_generation;
+    static uint32_t last_joint_us;
+    static float last_joint_yaw;
+    static uint8_t next = 0;
+    static uint8_t nav_divider;
+    static uint8_t manual_diag_divider;
+    uint32_t nav_generation=0U;
+    SP_TimedFeedback_t *packet=&tx[next];
+    SP_GimbalToVision_t *frame = &packet->feedback;
+    frame->head[0] = 'S';
+    frame->head[1] = 'P';
+    frame->mode = sp_send_mode;
 
-    /* 四元数: INS.q 顺序即 [w,x,y,z], 与视觉端按 wxyz 读取一致, 直接填入
-     * 反馈源全部来自云台 C 板(FF 云台板 INS) */
-    tx.q[0] = INS.q[0];
-    tx.q[1] = INS.q[1];
-    tx.q[2] = INS.q[2];
-    tx.q[3] = INS.q[3];
+    /* Same W as the chassis reference. Body gyro components are not Euler rates.
+     * The legacy wire intentionally has pitch-down commands and pitch-up feedback. */
+    uint32_t sample_time_us;
+    const int pose_source=GimbalGetUploadFeedback(frame->q,&frame->yaw,&frame->yaw_vel,
+                              &frame->pitch,&frame->pitch_vel,&sample_time_us);
+    if(!pose_source)return;
+    /* Feedback mode 2 identifies local INS capture data; it is deliberately
+     * distinct from shared-W control availability (mode 1). Wire size and
+     * cadence stay unchanged. This is not command-mode 2. */
+    if(pose_source==2)frame->mode=2;
 
-    /* 云台角度/角速度(rad, rad/s):
-     * INS.Yaw/Pitch 单位为度, 换算为弧度; Gyro 为 rad/s(轴约定:
-     * Gyro[2]=yaw 轴角速度, Gyro[1]=pitch 轴角速度).
-     * pitch 使用 INS.Pitch 与 FF 角度环(IMU Pitch)反馈同源 */
-    tx.yaw = INS.Yaw * 0.01745329252f;
-    tx.yaw_vel = INS.Gyro[2];
-    tx.pitch = INS.Pitch * 0.01745329252f;
-    tx.pitch_vel = INS.Gyro[1];
+    frame->bullet_speed = sp_bullet_speed;
+    frame->bullet_count = sp_bullet_count;
 
-    tx.bullet_speed = sp_bullet_speed;
-    tx.bullet_count = sp_bullet_count;
-
-    tx.crc16 = SPGetCRC16((uint8_t *)&tx, sizeof(tx) - sizeof(tx.crc16));
-    USBTransmit((uint8_t *)&tx, sizeof(tx));
+    frame->crc16 = SPGetCRC16((uint8_t *)frame, sizeof(*frame) - sizeof(frame->crc16));
+    packet->timing.head[0]='T';packet->timing.head[1]='S';
+    packet->timing.sequence=sequence++;
+    packet->timing.sample_time_us=sample_time_us;
+    packet->timing.crc16=SPGetCRC16((uint8_t *)&packet->timing,
+        sizeof(packet->timing)-sizeof(packet->timing.crc16));
+    uint16_t wire_size=sizeof(packet->timing)+sizeof(packet->feedback);
+#ifdef GIMBAL_BOARD
+    if (++nav_divider >= 20U) {
+        nav_divider=0U;
+        ChassisWheelPacket wheel;
+        uint32_t wheel_us;
+        const uint32_t generation=RobotCMDChassisWheel(&wheel,&wheel_us);
+        float joint_yaw,joint_pitch;
+        const uint32_t joint_us=(uint32_t)DWT_GetTimeline_us();
+        if (generation && generation!=last_nav_generation &&
+            GimbalGetJointPose(&joint_yaw,&joint_pitch) &&
+            (uint32_t)(joint_us-wheel_us)<100000U) {
+            SP_NavigationTelemetry_t *nav=&packet->navigation;
+            nav->head[0]='N';nav->head[1]='W';nav->sequence=nav_sequence;
+            nav->wheel_sample_us=wheel_us;nav->joint_sample_us=joint_us;
+            nav->vx_m_s=wheel.vx_m_s;nav->vy_m_s=wheel.vy_m_s;
+            nav->wz_rad_s=wheel.wz_rad_s;
+            nav->residual_m2_s2=wheel.residual_m2_s2;
+            /* Wheel-to-gun transform is R(-joint_yaw).  The same measured
+             * mounting correction used for RC translation therefore enters
+             * this telemetry with the opposite sign.  Do not alter the IMU
+             * yaw or controller's joint feedback. */
+            nav->joint_yaw_rad=remainderf(joint_yaw-
+                CHASSIS_GUN_YAW_CALIBRATION_DEG*(3.14159265359f/180.0f),
+                6.28318530718f);
+            const uint32_t dt_us=joint_us-last_joint_us;
+            nav->joint_yaw_rate_rad_s=(last_joint_us && dt_us>1000U && dt_us<100000U)
+                ? remainderf(joint_yaw-last_joint_yaw,6.28318530718f)*1000000.0f/dt_us
+                : 0.0f;
+            nav->valid=(last_joint_us && dt_us>1000U && dt_us<100000U);
+            nav->crc16=SPGetCRC16((uint8_t *)nav,sizeof(*nav)-2U);
+            wire_size+=sizeof(*nav);
+            nav_generation=generation;
+            last_joint_yaw=joint_yaw;last_joint_us=joint_us;
+        }
+    }
+    if (++manual_diag_divider >= 5U) {
+        manual_diag_divider=0U;
+        SP_ManualDriveTelemetry_t diag={0};
+        uint32_t generation;
+        do {
+            generation=manual_drive_generation;
+            __DMB();
+            diag.drive=manual_drive_snapshot[generation & 1U];
+            __DMB();
+        } while (generation!=manual_drive_generation);
+        if (diag.drive.left_switch == 2U) {
+            diag.head[0]='R';diag.head[1]='D';
+            diag.sequence=sequence;
+            diag.sample_time_us=(uint32_t)DWT_GetTimeline_us();
+            diag.crc16=SPGetCRC16((uint8_t *)&diag,sizeof(diag)-2U);
+            memcpy((uint8_t *)packet+wire_size,&diag,sizeof(diag));
+            wire_size+=sizeof(diag);
+        }
+    }
+#endif
+    if (USBTransmit((uint8_t *)packet, wire_size) == 0U)
+    {
+        dbg_sp_tx_ok_count++;
+        if(nav_generation){last_nav_generation=nav_generation;nav_sequence++;}
+        next ^= 1U;
+    }
+    else
+        dbg_sp_tx_busy_count++;
 }
 
 /* ============================ 接收(VisionToGimbal) ============================ */
-static SP_VisionToGimbal_t sp_rx;      // 校验通过后更新的最新一帧
-static uint8_t sp_rx_valid = 0;        // 是否已收到过有效帧
+// USB RX runs in interrupt context while RobotCMDTask consumes commands at
+// 200 Hz. Publish only a completely copied frame.
+static SP_VisionToGimbal_t sp_rx[2];
+static volatile uint8_t sp_rx_active = 0;
+static volatile uint8_t sp_rx_valid = 0;
 static DaemonInstance *sp_daemon;      // 视觉离线检测
 static uint8_t *sp_usb_rx_buff_src;    // USB 接收缓冲指针(USBInit 返回)
 
 static uint8_t sp_rx_buff[sizeof(SP_VisionToGimbal_t)]; // 帧拼装缓冲
 static uint16_t sp_rx_idx = 0;                          // 已拼装字节数
+static uint8_t nav_rx_buff[15];
+static uint8_t nav_rx_idx;
+static volatile uint32_t nav_rx_generation;
+static volatile uint32_t nav_rx_tick_ms;
+static float nav_rx_values[3];
+volatile uint32_t dbg_nav_rx_valid_count;
+volatile uint32_t dbg_nav_rx_crc_error_count;
 
 /* USB 中断上下文调用: 逐字节找 'S','P' 帧头, 凑满整帧后校验 */
 static void SPParseVision(uint16_t recv_len)
 {
     uint8_t *src = sp_usb_rx_buff_src;
     uint16_t i, j;
+    dbg_sp_rx_byte_count += recv_len;
     for (i = 0; i < recv_len; i++)
     {
         uint8_t b = src[i];
+        /* A5 navigation and SP aim share one VCP receiver. A complete A5
+         * packet is consumed before SP header scanning, so payload bytes
+         * cannot masquerade as a partial vision frame. */
+        if (nav_rx_idx != 0U || (sp_rx_idx == 0U && b == 0xA5U))
+        {
+            nav_rx_buff[nav_rx_idx++] = b;
+            if (nav_rx_idx == sizeof(nav_rx_buff))
+            {
+                uint16_t sum = 0U;
+                float values[3];
+                for (j = 0; j < 13U; ++j) sum = (uint16_t)(sum + nav_rx_buff[j]);
+                nav_rx_idx = 0U;
+                memcpy(values, nav_rx_buff + 1, sizeof(values));
+                if (sum == (uint16_t)(nav_rx_buff[13] | (nav_rx_buff[14] << 8)) &&
+                    isfinite(values[0]) && isfinite(values[1]) && isfinite(values[2]))
+                {
+                    memcpy(nav_rx_values, values, sizeof(values));
+                    nav_rx_tick_ms = HAL_GetTick();
+                    __DMB();
+                    ++nav_rx_generation;
+                    ++dbg_nav_rx_valid_count;
+                }
+                else ++dbg_nav_rx_crc_error_count;
+            }
+            continue;
+        }
         if (sp_rx_idx < 2)
         {
             /* 找帧头 */
@@ -135,7 +330,17 @@ static void SPParseVision(uint16_t recv_len)
             else /* sp_rx_idx == 1 */
             {
                 if (b == 'P') sp_rx_buff[1] = b, sp_rx_idx = 2;
-                else          sp_rx_idx = 0; /* 重新找头 */
+                else if (b == 'S')
+                {
+                    sp_rx_buff[0] = b;
+                    sp_rx_idx = 1;
+                    dbg_sp_rx_resync_count++;
+                }
+                else
+                {
+                    sp_rx_idx = 0;
+                    dbg_sp_rx_resync_count++;
+                }
             }
         }
         else
@@ -146,28 +351,93 @@ static void SPParseVision(uint16_t recv_len)
                 sp_rx_idx = 0;
                 if (SPCheckCRC16(sp_rx_buff, sizeof(sp_rx_buff)))
                 {
-                    /* 校验通过, 更新最新帧(小端机器上 packed 结构字节序天然一致) */
-                    for (j = 0; j < sizeof(sp_rx); j++)
-                        ((uint8_t *)&sp_rx)[j] = sp_rx_buff[j];
+                    SP_VisionToGimbal_t candidate;
+                    memcpy(&candidate,sp_rx_buff,sizeof(candidate));
+                    /* Production command modes are 0=disabled, 1=control,
+                     * 2=single-shot request and 3=continuous-fire level.
+                     * Rejecting mode 3 here made every refreshed continuous
+                     * command disappear before VisionAimSet could consume it. */
+                    const uint8_t production_mode = candidate.mode <= 3U;
+                    /* 122/123 carry the optional pitch load-map table; the
+                     * older primary/feedforward/low-speed groups use
+                     * 124..126.  Keep all five bench modes behind the same
+                     * finite-value validation and outside production modes. */
+                    const uint8_t pitch_tuning_mode = candidate.mode >= 122U && candidate.mode <= 126U;
+                    if((!production_mode && !pitch_tuning_mode) || (candidate.mode!=0 && (!isfinite(candidate.yaw) || !isfinite(candidate.yaw_vel) ||
+                       !isfinite(candidate.yaw_acc) || !isfinite(candidate.pitch) ||
+                       !isfinite(candidate.pitch_vel) || !isfinite(candidate.pitch_acc)))) {
+                        dbg_sp_rx_value_error_count++;
+                        continue;
+                    }
+                    /* 先写非活动缓冲，完整复制后再发布索引。 */
+                    uint8_t next = (uint8_t)(sp_rx_active ^ 1U);
+                    for (j = 0; j < sizeof(SP_VisionToGimbal_t); j++)
+                        ((uint8_t *)&sp_rx[next])[j] = sp_rx_buff[j];
+                    sp_rx_active = next;
                     sp_rx_valid = 1;
+                    dbg_sp_rx_valid_count++;
+                    dbg_sp_rx_last_valid_tick_ms = HAL_GetTick();
+                    dbg_sp_rx_last_valid_time_us = DWT_GetTimeline_us();
+                    const uint32_t trace_index=dbg_sp_command_rx_trace_write&
+                        (SP_COMMAND_RX_TRACE_CAPACITY-1U);
+                    dbg_sp_command_rx_trace[trace_index]=(SP_CommandRxTrace_t){
+                        (uint32_t)dbg_sp_rx_last_valid_time_us,
+                        dbg_sp_rx_valid_count,candidate.crc16,candidate.mode,0U};
+                    __DMB();
+                    dbg_sp_command_rx_trace_write++;
                     DaemonReload(sp_daemon);
                 }
+                else
+                    dbg_sp_rx_crc_error_count++;
             }
         }
     }
 }
 
-const SP_VisionToGimbal_t *SPProtocolGetRecv(void)
+uint8_t SPProtocolNavigationSnapshot(float *vx_m_s, float *vy_m_s,
+                                     float *wz_rad_s, uint32_t *age_ms)
 {
-    return sp_rx_valid ? &sp_rx : NULL;
+    uint32_t before, after, tick;
+    float values[3];
+    do {
+        before = nav_rx_generation;
+        __DMB();
+        memcpy(values, nav_rx_values, sizeof(values));
+        tick = nav_rx_tick_ms;
+        __DMB();
+        after = nav_rx_generation;
+    } while (before != after);
+    if (after == 0U) return 0U;
+    *vx_m_s = values[0]; *vy_m_s = values[1]; *wz_rad_s = values[2];
+    *age_ms = HAL_GetTick() - tick;
+    return 1U;
 }
 
-/* 视觉在线状态查询: 距上次有效帧 25ms 内(sp_daemon reload_count=5, 由 DaemonTask 递减)视为在线,
+const SP_VisionToGimbal_t *SPProtocolGetRecv(void)
+{
+    return sp_rx_valid ? &sp_rx[sp_rx_active] : NULL;
+}
+
+/* 视觉在线状态查询: 距上次有效帧 50ms 内(sp_daemon reload_count=5, DaemonTask 10ms 递减)视为在线,
  * 供消费口(VisionAimSet)在视觉掉线后停止按旧帧增量累加.
  * Init 前 sp_daemon 为空指针时保守按"离线"处理, 避免异常时序下消费旧增量导致云台漂移. */
 uint8_t SPProtocolIsOnline(void)
 {
     return (sp_daemon != NULL) && DaemonIsOnline(sp_daemon);
+}
+
+uint32_t SPProtocolGetRxValidCount(void) { return dbg_sp_rx_valid_count; }
+
+uint32_t SPProtocolGetRxAgeMs(void)
+{
+    if (sp_rx_valid == 0U)
+        return UINT32_MAX;
+    return HAL_GetTick() - dbg_sp_rx_last_valid_tick_ms;
+}
+
+uint64_t SPProtocolGetRxTimeUs(void)
+{
+    return dbg_sp_rx_last_valid_time_us;
 }
 
 void SPProtocolInit(void)
@@ -178,8 +448,20 @@ void SPProtocolInit(void)
     Daemon_Init_Config_s daemon_conf = {
         .callback = NULL,      // USB 接收为硬件自动连续, 无需离线重启
         .owner_id = NULL,
-        .reload_count = 5,     // 5ms * 5 = 25ms 未收到有效帧判离线(由 DaemonTask 检查)
+        .reload_count = 20,    // 200ms无有效帧才离线；短丢帧由消费口限时外推
     };
     sp_daemon = DaemonRegister(&daemon_conf);
     LOGINFO("[SP] SP protocol init success");
+}
+
+uint32_t SPProtocolSnapshot(SP_VisionToGimbal_t *out,uint64_t *time_us) {
+    uint32_t generation;
+    do {
+        generation=dbg_sp_rx_valid_count;
+        __DMB();
+        *out=sp_rx[sp_rx_active];
+        *time_us=dbg_sp_rx_last_valid_time_us;
+        __DMB();
+    } while(generation!=dbg_sp_rx_valid_count);
+    return generation;
 }

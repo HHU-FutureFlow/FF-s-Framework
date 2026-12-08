@@ -58,7 +58,6 @@ void RobotTask()
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
     ChassisTask();
-    GimbalTask();
     ShootTask();
 #endif
 

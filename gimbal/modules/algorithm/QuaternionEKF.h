@@ -43,6 +43,8 @@ typedef struct
     float accLPFcoef;
     float gyro_norm;
     float accl_norm;
+    float accel_vibration_energy;
+    uint8_t gravity_observation_valid;
     float AdaptiveGainScale;
 
     float Roll;

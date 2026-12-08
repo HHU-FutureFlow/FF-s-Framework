@@ -35,6 +35,14 @@ void RobotInit()
     ShootInit();
 #endif
 
+#if defined(GIMBAL_BOARD)
+    // 双板云台板: 补调裁判系统初始化(原在 ChassisInit 内, 双板下不执行 ChassisInit,
+    // 若不初始化则 referee_recv_info 为 NULL, StartUITASK 中 MyUIInit 解引用 NULL 会 HardFault,
+    // 且 dbg_bullet_speed 恒为 0, SP 上行弹速只能发占位值 15)
+    static Referee_Interactive_info_t ui_data_gimbal;
+    UITaskInit(&huart6, &ui_data_gimbal);
+#endif
+
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
     ChassisInit();
 #endif
@@ -49,7 +57,6 @@ void RobotTask()
 {
 #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
     RobotCMDTask();
-    GimbalTask();
     ShootTask();
 #endif
 

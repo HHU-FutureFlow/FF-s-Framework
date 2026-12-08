@@ -1,6 +1,7 @@
 # ---- 构建产物 ----
 cmake-build-*/
 build/
+build*/
 out/
 *.o
 *.a
@@ -29,7 +30,6 @@ Thumbs.db
 *.log
 *.tmp
 *.bak
-*.bak_*
 
 # ---- 生成/缓存 ----
 CMakeCache.txt

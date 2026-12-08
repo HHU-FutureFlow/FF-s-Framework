@@ -15,16 +15,20 @@ set(CMAKE_AR arm-none-eabi-ar)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) 
 
-# 指定工程名称和语言类型
-get_filename_component(PROJECT_ID "${CMAKE_SOURCE_DIR}" NAME)
-project(${PROJECT_ID} C ASM)
+# 指定工程名称和语言类型。工程名是固件合同的一部分，不能从工作区目录名或
+# 临时盘符推导，否则短路径构建会生成 C.elf 等错误产物。
+project(gimbal C ASM)
 
-# 选择构建类型
-set(CMAKE_BUILD_TYPE Debug) # Debug Release RelWithDebInfo MinSizeRel
+# Honour the build type selected by the build entry point.  A default is only
+# needed when CMake is invoked directly without -DCMAKE_BUILD_TYPE.
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
 
 # board specific settings, arch/fpu/instruction
 set(MCU_FLAGS -mcpu=cortex-m4 -mthumb -mthumb-interwork -mfloat-abi=hard -mfpu=fpv4-sp-d16)
 set(LINKER_SCRIPT "${CMAKE_SOURCE_DIR}/STM32F407IGHx_FLASH.ld") # 指定链接脚本
+set(LINKER_SCRIPT_OPTION "../STM32F407IGHx_FLASH.ld") # GNU ld on Windows cannot open a non-ASCII absolute path reliably.
 set(DSP_NAME "libCMSISDSP.a") # 指定DSP库名称
 link_directories(${CMAKE_SOURCE_DIR}/Middlewares/ST/ARM/DSP/Lib)
 
@@ -32,10 +36,10 @@ link_directories(${CMAKE_SOURCE_DIR}/Middlewares/ST/ARM/DSP/Lib)
 add_compile_options(-pipe ${MCU_FLAGS} -Wall -fmessage-length=0 # basic options
                     -ffunction-sections -fdata-sections -fno-common # optimize options 
                     )
-add_link_options(-pipe ${MCU_FLAGS} -T${LINKER_SCRIPT} -Wl,--no-warn-rwx-segments # close RWX warning
+add_link_options(-pipe ${MCU_FLAGS} -T${LINKER_SCRIPT_OPTION} -Wl,--no-warn-rwx-segments # close RWX warning
                  -lm -lc -lnosys # lib options
-                 -Wl,--gc-sections -flto -specs=nano.specs -specs=nosys.specs # optimize options
-                 -Wl,-Map=${PROJECT_BINARY_DIR}/${PROJECT_NAME}.map -Wl,--cref -Wl,--print-memory-usage # map options
+                 -Wl,--gc-sections -Wl,--build-id=sha1 -specs=nano.specs -specs=nosys.specs # optimize options
+                 -Wl,-Map=${PROJECT_NAME}.map -Wl,--print-memory-usage # map options
                  ) # if your executable is too large , try option '-s' to strip symbols
 
 # add_compile_definitions() works for compile stage
@@ -47,6 +51,7 @@ add_definitions(
     ) # need -D<macro> to define macro
 
 # add inc
+include_directories(${CMAKE_SOURCE_DIR}/../common)
 # 递归包含头文件的函数
 function(include_sub_directories_recursively root_dir)
     if (IS_DIRECTORY ${root_dir})               # 当前路径是一个目录吗，是的话就加入到包含目录

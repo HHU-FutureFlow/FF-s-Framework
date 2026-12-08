@@ -22,6 +22,7 @@ static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb;
 
 #ifdef CHASSIS_BOARD
 #include "can_comm.h"
+#include "gimbal_link.h"
 #include "ins_task.h"
 static CANCommInstance *chasiss_can_comm;
 attitude_t *Chassis_IMU_data;
@@ -33,7 +34,6 @@ static Subscriber_t *chassis_sub;
 #endif
 
 static Chassis_Ctrl_Cmd_s chassis_cmd_recv;
-static Chassis_Upload_Data_s chassis_feedback_data;
 static PIDInstance buffer_PID;
 static referee_info_t *referee_data;
 static Referee_Interactive_info_t ui_data;
@@ -65,6 +65,137 @@ volatile float chassis_debug_motor_speed_rf;
 volatile float chassis_debug_motor_speed_lb;
 volatile float chassis_debug_motor_speed_rb;
 
+/* 50 Hz frozen evidence for the next chassis/nav run. Read over DAP only
+ * after the vehicle has stopped; never poll a moving control task. */
+typedef struct __attribute__((packed)) {
+    uint32_t time_ms;
+    int16_t command_vx_mm_s, command_vy_mm_s, command_wz_mrad_s;
+    int16_t reference_rpm[4], feedback_rpm[4];
+    uint8_t mode, can_online;
+    int16_t speed_pid_output[4];
+    uint16_t drive_can_age_ms;
+} ChassisMotionTrace;
+#define CHASSIS_TRACE_CAPACITY 256U
+volatile ChassisMotionTrace dbg_chassis_motion_trace[CHASSIS_TRACE_CAPACITY];
+volatile uint32_t dbg_chassis_motion_trace_write;
+volatile uint32_t dbg_chassis_motion_trace_freeze;
+/* 0=manual capture, 1=armed, 2=event seen, 3=event capture complete.
+ * Only freezes this diagnostic ring; motor control and wheel telemetry continue. */
+volatile uint32_t dbg_chassis_motion_trace_trigger;
+static uint8_t chassis_trace_divider;
+static uint8_t chassis_was_active;
+volatile uint32_t dbg_chassis_wheel_feedback_stale_stops;
+static int16_t chassis_trace_last_vx, chassis_trace_last_vy;
+static uint8_t chassis_trace_post_event;
+
+static void ResetChassisSpeedPID(void)
+{
+#if !CHASSIS_USE_N630_VESC
+    DJIMotorInstance *motors[4] = {motor_lf, motor_rf, motor_lb, motor_rb};
+    for (uint8_t i = 0; i < 4U; ++i) {
+        PIDInstance *pid = &motors[i]->motor_controller.speed_PID;
+        pid->Iout = pid->ITerm = pid->Last_ITerm = 0.0f;
+        pid->Output = pid->Last_Output = 0.0f;
+    }
+#endif
+}
+
+static void RecordChassisMotion(void)
+{
+    if (++chassis_trace_divider < 4U) return;
+    chassis_trace_divider = 0U;
+#if !CHASSIS_USE_N630_VESC
+    DJIMotorInstance *motors[4] = {motor_lf, motor_rf, motor_lb, motor_rb};
+#endif
+    if (!dbg_chassis_motion_trace_freeze) {
+        ChassisMotionTrace sample = {0};
+        sample.time_ms = HAL_GetTick();
+        sample.command_vx_mm_s = (int16_t)chassis_cmd_recv.vx;
+        sample.command_vy_mm_s = (int16_t)chassis_cmd_recv.vy;
+        sample.command_wz_mrad_s = (int16_t)(chassis_cmd_recv.wz * DEGREE_2_RAD * 1000.0f);
+        sample.mode = (uint8_t)chassis_cmd_recv.chassis_mode;
+#ifdef CHASSIS_BOARD
+        sample.can_online = CANCommIsOnline(chasiss_can_comm);
+        const uint32_t age_us=(uint32_t)DWT_GetTimeline_us()-chasiss_can_comm->last_valid_rx_us;
+        sample.drive_can_age_ms=(uint16_t)(age_us/1000U>UINT16_MAX?UINT16_MAX:age_us/1000U);
+#endif
+#if !CHASSIS_USE_N630_VESC
+        for (uint8_t i = 0; i < 4U; ++i) {
+            sample.reference_rpm[i] = (int16_t)(motors[i]->motor_controller.pid_ref / 6.0f);
+            sample.feedback_rpm[i] = (int16_t)(motors[i]->measure.speed_aps / 6.0f);
+            sample.speed_pid_output[i] = (int16_t)motors[i]->motor_controller.speed_PID.Output;
+        }
+#endif
+        const uint32_t index = dbg_chassis_motion_trace_write % CHASSIS_TRACE_CAPACITY;
+        dbg_chassis_motion_trace[index] = sample;
+        __DMB();
+        ++dbg_chassis_motion_trace_write;
+        if (dbg_chassis_motion_trace_trigger == 1U) {
+            const int32_t dx = (int32_t)sample.command_vx_mm_s - chassis_trace_last_vx;
+            const int32_t dy = (int32_t)sample.command_vy_mm_s - chassis_trace_last_vy;
+            uint8_t wheel_overspeed = 0U;
+            for (uint8_t i = 0U; i < 4U; ++i) {
+                const int32_t fb = sample.feedback_rpm[i];
+                const int32_t ref = sample.reference_rpm[i];
+                if ((fb > 500 || fb < -500) &&
+                    (fb - ref > 300 || ref - fb > 300)) wheel_overspeed = 1U;
+            }
+            if ((dx > 150 || dx < -150 || dy > 150 || dy < -150 || wheel_overspeed) &&
+                sample.mode == CHASSIS_NO_FOLLOW) {
+                dbg_chassis_motion_trace_trigger = 2U;
+                chassis_trace_post_event = 50U;
+            }
+        } else if (dbg_chassis_motion_trace_trigger == 2U) {
+            if (--chassis_trace_post_event == 0U) {
+                dbg_chassis_motion_trace_freeze = 1U;
+                dbg_chassis_motion_trace_trigger = 3U;
+            }
+        }
+        chassis_trace_last_vx = sample.command_vx_mm_s;
+        chassis_trace_last_vy = sample.command_vy_mm_s;
+    }
+#ifdef CHASSIS_BOARD
+    ChassisWheelPacket wheel = {0};
+#if !CHASSIS_USE_N630_VESC
+    const uint32_t now_us = (uint32_t)DWT_GetTimeline_us();
+    uint32_t age_sum = 0U;
+    uint8_t valid = 1U;
+    float u[4];
+    for (uint8_t i = 0; i < 4U; ++i) {
+        DJI_Motor_Measure_s measure;
+        uint32_t sample_us;
+        const uint32_t generation = DJIMotorGetFeedback(motors[i], &measure, &sample_us);
+        const uint32_t age = now_us - sample_us;
+        if (!generation || !DaemonIsOnline(motors[i]->daemon) || age > 20000U)
+            valid = 0U;
+        age_sum += age < 20000U ? age : 20000U;
+        u[i] = measure.speed_aps * DEGREE_2_RAD *
+               (RADIUS_WHEEL * 0.001f) / REDUCTION_RATIO_WHEEL;
+    }
+    if (valid) {
+        const float k = 0.7071067811865475f;
+        const float r = WHEEL_DIST_TO_CENTER * 0.001f;
+        wheel.vx_m_s = (-u[0] + u[1] - u[2] + u[3]) / (4.0f * k);
+        wheel.vy_m_s = (u[0] + u[1] - u[2] - u[3]) / (4.0f * k);
+        wheel.wz_rad_s = (u[0] + u[1] + u[2] + u[3]) / (4.0f * r);
+        const float predicted[4] = {
+            k*(-wheel.vx_m_s+wheel.vy_m_s)+r*wheel.wz_rad_s,
+            k*( wheel.vx_m_s+wheel.vy_m_s)+r*wheel.wz_rad_s,
+            k*(-wheel.vx_m_s-wheel.vy_m_s)+r*wheel.wz_rad_s,
+            k*( wheel.vx_m_s-wheel.vy_m_s)+r*wheel.wz_rad_s};
+        for (uint8_t i=0; i<4U; ++i) {
+            const float difference = predicted[i]-u[i];
+            wheel.residual_m2_s2 += difference*difference;
+        }
+        wheel.valid = 1U;
+    }
+    const uint32_t sample_us = now_us - age_sum/4U;
+    CANCommSendStamped(chasiss_can_comm, &wheel, sample_us,
+                       offsetof(ChassisWheelPacket,sample_age_us));
+#endif
+#endif
+}
+
 static void UpdateChassisDebugData()
 {
     chassis_debug_wz = chassis_cmd_recv.wz;
@@ -91,6 +222,9 @@ static float OutputShaftSpeedToMotorRef(float output_shaft_speed)
 #if CHASSIS_USE_N630_VESC
     return output_shaft_speed * REDUCTION_RATIO_WHEEL * RAD_2_DEGREE;
 #else
+    /* This chassis uses PowerControl(), which converts measure.speed_aps to
+     * RPM before calling the speed PID. Its reference must therefore be RPM.
+     * Passing degrees/second here makes the target six times too large. */
     return output_shaft_speed * REDUCTION_RATIO_WHEEL / RPM_2_RAD_PER_SEC;
 #endif
 }
@@ -198,8 +332,8 @@ void ChassisInit()
             .tx_id = 0x311,
             .rx_id = 0x312,
         },
-        .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s),
-        .send_data_len = sizeof(Chassis_Upload_Data_s),
+        .recv_data_len = sizeof(ChassisDrivePacket),
+        .send_data_len = sizeof(ChassisWheelPacket),
     };
     chasiss_can_comm = CANCommInit(&comm_conf);
 #endif
@@ -232,6 +366,18 @@ static void OmniCalculate()
     vt_rb = (sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER) / RADIUS_WHEEL;
 }
 
+static void NavBodyOmniCalculate()
+{
+    /* Reuse the direction mapping already checked in FF's temporary dual-board
+     * navigation: x forward, y left, yaw CCW. All lengths are mm here. */
+    const float k = 0.7071067811865475f;
+    const float rotation = chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER;
+    vt_lf = (k * (-chassis_cmd_recv.vx + chassis_cmd_recv.vy) + rotation) / RADIUS_WHEEL;
+    vt_rf = (k * ( chassis_cmd_recv.vx + chassis_cmd_recv.vy) + rotation) / RADIUS_WHEEL;
+    vt_lb = (k * (-chassis_cmd_recv.vx - chassis_cmd_recv.vy) + rotation) / RADIUS_WHEEL;
+    vt_rb = (k * ( chassis_cmd_recv.vx - chassis_cmd_recv.vy) + rotation) / RADIUS_WHEEL;
+}
+
 
 static void LimitChassisOutput()
 {
@@ -252,13 +398,47 @@ static void EstimateSpeed()
 {
 }
 
+/* Four-wheel motion is enabled only for fresh, valid board-to-board commands. */
+#define CHASSIS_MOTION_ENABLED 1
+
+static uint8_t ChassisWheelFeedbackFresh(void)
+{
+#if CHASSIS_USE_N630_VESC
+    return 1U;
+#else
+    DJIMotorInstance *motors[4]={motor_lf,motor_rf,motor_lb,motor_rb};
+    const uint32_t now=(uint32_t)DWT_GetTimeline_us();
+    for(uint8_t i=0U;i<4U;++i) {
+        DJI_Motor_Measure_s feedback;
+        uint32_t sample_us=0U;
+        if(!DJIMotorGetFeedback(motors[i],&feedback,&sample_us) ||
+           !DaemonIsOnline(motors[i]->daemon) ||
+           (uint32_t)(now-sample_us)>20000U) return 0U;
+    }
+    return 1U;
+#endif
+}
+
 void ChassisTask()
 {
 #ifdef ONE_BOARD
     SubGetMessage(chassis_sub, &chassis_cmd_recv);
 #endif
 #ifdef CHASSIS_BOARD
-    chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
+    if(CANCommIsOnline(chasiss_can_comm)) {
+        ChassisDrivePacket drive;
+        uint32_t first_us,complete_us;
+        CANCommSnapshot(chasiss_can_comm,&drive,&first_us,&complete_us);
+        /* Only this legacy drive application uses mm/s and deg/s. */
+        chassis_cmd_recv.vx=drive.vx_m_s*1000;
+        chassis_cmd_recv.vy=drive.vy_m_s*1000;
+        chassis_cmd_recv.wz=drive.wz_rad_s*RAD_2_DEGREE;
+        chassis_cmd_recv.offset_angle=drive.offset_rad*RAD_2_DEGREE;
+        chassis_cmd_recv.chassis_mode=drive.mode;
+    } else {
+        chassis_cmd_recv.vx=chassis_cmd_recv.vy=chassis_cmd_recv.wz=0;
+        chassis_cmd_recv.chassis_mode=CHASSIS_ZERO_FORCE;
+    }
 #endif
 
     chassis_debug_recv_vx = chassis_cmd_recv.vx;
@@ -266,37 +446,70 @@ void ChassisTask()
     chassis_debug_recv_offset_angle = chassis_cmd_recv.offset_angle;
     chassis_debug_recv_wz = chassis_cmd_recv.wz;
 
+#if !CHASSIS_MOTION_ENABLED
+    chassis_cmd_recv.vx = 0.0f;
+    chassis_cmd_recv.vy = 0.0f;
+    chassis_cmd_recv.wz = 0.0f;
+#if CHASSIS_USE_N630_VESC
+    N630MotorStop(motor_lf);
+    N630MotorStop(motor_rf);
+    N630MotorStop(motor_lb);
+    N630MotorStop(motor_rb);
+#else
+    DJIMotorStop(motor_lf);
+    DJIMotorStop(motor_rf);
+    DJIMotorStop(motor_lb);
+    DJIMotorStop(motor_rb);
+#endif
+    return;
+#endif
+
     SetPowerLimit(1000000.0f);
     //SetPowerLimit(referee_data->GameRobotState.chassis_power_limit);
 
-    if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
+    const uint8_t wheel_feedback_fresh=ChassisWheelFeedbackFresh();
+    if (!wheel_feedback_fresh) ++dbg_chassis_wheel_feedback_stale_stops;
+    if (!wheel_feedback_fresh || chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE ||
+        (chassis_cmd_recv.chassis_mode != CHASSIS_NO_FOLLOW &&
+         chassis_cmd_recv.chassis_mode != CHASSIS_NAV_BODY))
     {
-
+        if (chassis_was_active) ResetChassisSpeedPID();
+        chassis_was_active = 0U;
 #if CHASSIS_USE_N630_VESC
-        N630MotorEnable(motor_lf);
-        N630MotorEnable(motor_rf);
-        N630MotorEnable(motor_lb);
-        N630MotorEnable(motor_rb);
+        N630MotorStop(motor_lf); N630MotorStop(motor_rf);
+        N630MotorStop(motor_lb); N630MotorStop(motor_rb);
 #else
-        DJIMotorEnable(motor_lf);
-        DJIMotorEnable(motor_rf);
-        DJIMotorEnable(motor_lb);
-        DJIMotorEnable(motor_rb);
+        DJIMotorStop(motor_lf); DJIMotorStop(motor_rf);
+        DJIMotorStop(motor_lb); DJIMotorStop(motor_rb);
 #endif
+        RecordChassisMotion();
+        return;
     }
+    chassis_was_active = 1U;
+#if CHASSIS_USE_N630_VESC
+    N630MotorEnable(motor_lf); N630MotorEnable(motor_rf);
+    N630MotorEnable(motor_lb); N630MotorEnable(motor_rb);
+#else
+    DJIMotorEnable(motor_lf); DJIMotorEnable(motor_rf);
+    DJIMotorEnable(motor_lb); DJIMotorEnable(motor_rb);
+#endif
 
     switch (chassis_cmd_recv.chassis_mode)
     {
     case CHASSIS_NO_FOLLOW:
         chassis_cmd_recv.wz = 0;
         break;
+    case CHASSIS_NAV_BODY:
+        /* Body-frame command; preserve the requested CCW yaw rate. */
+        chassis_cmd_recv.offset_angle = 0.0f;
+        break;
     case CHASSIS_FOLLOW_GIMBAL_YAW:
         chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
         break;
-    case CHASSIS_ROTATE:
-        chassis_cmd_recv.wz = 400;
-        break;
     default:
+        /* Mode 1 used to mean independent spin. It is deliberately invalid
+         * now; an old/stale packet must never recreate angular motion. */
+        chassis_cmd_recv.wz = 0;
         break;
     }
 
@@ -305,17 +518,8 @@ void ChassisTask()
     uint8_t chassis_cmd_zero_now = (chassis_cmd_recv.vx > -0.5f && chassis_cmd_recv.vx < 0.5f) &&
                                    (chassis_cmd_recv.vy > -0.5f && chassis_cmd_recv.vy < 0.5f) &&
                                    (chassis_cmd_recv.wz > -0.5f && chassis_cmd_recv.wz < 0.5f);
-    if (chassis_cmd_zero_last && !chassis_cmd_zero_now)
-    {
-        motor_lf->motor_controller.speed_PID.Iout  = 0.0f;
-        motor_lf->motor_controller.speed_PID.ITerm = 0.0f;
-        motor_rf->motor_controller.speed_PID.Iout  = 0.0f;
-        motor_rf->motor_controller.speed_PID.ITerm = 0.0f;
-        motor_lb->motor_controller.speed_PID.Iout  = 0.0f;
-        motor_lb->motor_controller.speed_PID.ITerm = 0.0f;
-        motor_rb->motor_controller.speed_PID.Iout  = 0.0f;
-        motor_rb->motor_controller.speed_PID.ITerm = 0.0f;
-    }
+    if (!chassis_cmd_zero_last && chassis_cmd_zero_now)
+        ResetChassisSpeedPID();
     chassis_cmd_zero_last = chassis_cmd_zero_now;
 
     static float sin_theta, cos_theta;
@@ -325,11 +529,15 @@ void ChassisTask()
     chassis_vy = -chassis_cmd_recv.vx * sin_theta + chassis_cmd_recv.vy * cos_theta;
    
 
+    if (chassis_cmd_recv.chassis_mode == CHASSIS_NAV_BODY)
+        NavBodyOmniCalculate();
+    else {
 #if CHASSIS_TYPE
-    MecanumCalculate();
+        MecanumCalculate();
 #else
-    OmniCalculate();
+        OmniCalculate();
 #endif
+    }
 
     target_lf = vt_lf;
     now_lf = MotorSpeedToOutputShaftSpeed(motor_lf->measure.speed_aps);
@@ -337,11 +545,12 @@ void ChassisTask()
     UpdateChassisDebugData();
     EstimateSpeed();
     output_lf = motor_lf->motor_controller.speed_PID.Output;
+    RecordChassisMotion();
 
 #ifdef ONE_BOARD
     PubPushMessage(chassis_pub, (void *)&chassis_feedback_data);
 #endif
 #ifdef CHASSIS_BOARD
-    CANCommSend(chasiss_can_comm, (void *)&chassis_feedback_data);
+    /* No return packet: this telemetry has no consumer. */
 #endif
 }

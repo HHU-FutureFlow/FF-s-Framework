@@ -40,7 +40,7 @@ static void f_Integral_Limit(PIDInstance *pid)
     static float temp_Output, temp_Iout;
     temp_Iout = pid->Iout + pid->ITerm;
     temp_Output = pid->Pout + pid->Iout + pid->Dout;
-    if (abs(temp_Output) > pid->MaxOut)
+    if (fabsf(temp_Output) > pid->MaxOut)
     {
         if (pid->Err * pid->Iout > 0) // 积分却还在累积
         {
@@ -151,6 +151,10 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
         f_PID_ErrorHandle(pid);
 
     pid->dt = DWT_GetDeltaT(&pid->DWT_CNT); // 获取两次pid计算的时间间隔,用于积分和微分
+    // Motor PID runs at 1 kHz. Debug halts are not physical plant time and
+    // must not be integrated into one control update.
+    if (pid->dt <= 0.0f || pid->dt > 0.005f)
+        pid->dt = 0.001f;
 
     // 保存上次的测量值和误差,计算当前error
     pid->Measure = measure;

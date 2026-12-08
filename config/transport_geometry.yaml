@@ -1,0 +1,32 @@
+schema: 1
+hardware_geometry_status: PITCH_IMU_AXIS_CALIBRATED_MANUAL_20261112_PITCH_ZERO_ROUGH
+# Right-handed link axes: x forward, y left, z up. Quaternion is wxyz.
+# These mounting rotations are explicit priors, not measured calibration.
+chassis_from_chassis_imu_wxyz: [1.0, 0.0, 0.0, 0.0]
+# Bidirectional 360 deg yaw hand-eye calibration. Pure yaw identifies the
+# x/y tilt; rotation about sensor z remains the declared zero convention.
+pitch_link_from_gimbal_imu_wxyz: [0.7068041168, -0.0095529070, 0.0149548965, -0.7071867034]
+yaw_encoder_zero: 6730
+pitch_encoder_zero: 5597 # 2026-11-11: current barrel pose defined as rough mechanical horizontal; optical/barrel offset remains external calibration.
+yaw_encoder_sign: -1.0 # Encoder increase is physical negative yaw; verified against the gimbal IMU.
+yaw_world_drive_to_motor_sign: -1.0 # 20261112: negative motor voltage produced positive gimbal IMU yaw in coupled trace.
+pitch_encoder_sign: 1.0
+# Joint angle / motor-shaft angle. Two same-epoch 360 deg sweeps measured
+# +359.52 -> +360.55 deg and -359.43 -> -358.34 deg. The joint ratio is 1:1;
+# do not replace it with the 0.996 regression residual or short-sweep fits.
+yaw_motor_to_joint_ratio: 1.0
+pitch_motor_to_joint_ratio: 1.0
+first_can_frame_delay_us: 135 # wire-time prior, not measured one-way delay
+gimbal_imu_group_delay_us: 1500 # BMI088 2000 Hz / 230 Hz typical group delay; calibratable timing prior
+pitch_motor_feedback_delay_us: 0 # unmeasured motor sample-to-C-board RX age; compensation path is active
+yaw_observation_period_us: 1000 # one 6-byte CAN frame; 1 kHz short-horizon muzzle feedback
+yaw_observation_timeout_us: 20000 # no long-term PVA state without fresh gimbal-IMU feedback
+pva_horizon_us: 20000 # normal 50 Hz frame duration
+pva_velocity_grace_us: 10000 # at most 10 ms extra at endpoint velocity, acceleration zero
+motor_feedback_timeout_us: 20000 # same 20 ms criterion as the existing motor daemon
+can_command_timeout_us: 100000 # existing yaw/loader validity, also applied to drive
+external_command_timeout_us: 200000 # freshness for accepting a command; loss does not clear an accepted hold
+
+# Unchanged existing mechanical limits; externalized without tuning.
+pitch_min_deg: -29.5 # 2026-11-11: 5.4 deg inside measured safe lower pose (-34.89 deg).
+pitch_max_deg: 23.5 # 2026-11-11: 10.2 deg inside measured safe upper pose (+33.66 deg).

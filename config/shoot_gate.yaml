@@ -1,0 +1,21 @@
+status: TONGJI_FEEDBACK_GATE_20261113
+
+# Disabled for the current deployment.  The upper-computer mode=2 decision is
+# authoritative; the MCU does not add a second alignment veto.
+alignment_gate_enabled: false
+
+# DBUS switch values: 1=up, 2=down, 3=middle.
+# Left-middle selects external vision PVA.  Right-down is the explicit
+# live-fire arm position; right-middle remains available for tracking only.
+armed_left_switch: 3
+armed_right_switch: 2
+
+# Optional MCU execution gate.  The locally archived Tongji feedback gate used
+# 0.05 rad (2.86 deg), which is too permissive for a real 4 m armor target.
+# This is a two-axis combined angular error, not one degree on each axis.
+alignment_threshold_deg: 1.0
+
+# Existing loader speed-loop firing path.  This is deliberately not the
+# unverified LOAD_1_BULLET position-loop path.
+burst_rate_hz: 8.0
+bullet_speed_m_s: 30

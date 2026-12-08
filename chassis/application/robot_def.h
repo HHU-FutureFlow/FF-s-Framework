@@ -35,16 +35,21 @@
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
-#define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
-#define REDUCTION_RATIO_LOADER 19.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
-#define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
+/* Single-shot reference geometry imported from the supplied bench branch.
+ * It is an initial mechanical calibration, not an accepted control tuning:
+ * M3508 19:1 gearbox, 2:1 external gearing and eight loader pockets. */
+#define REDUCTION_RATIO_LOADER 38.0f
+#define NUM_PER_CIRCLE 8
+#define ONE_BULLET_TRIM 1.0f
+#define ONE_BULLET_DELTA_ANGLE \
+    (360.0f * REDUCTION_RATIO_LOADER / NUM_PER_CIRCLE * ONE_BULLET_TRIM)
 // 机器人底盘修改的参数,单位为mm(毫米)
 #define WHEEL_BASE 350              // 纵向轴距(前进后退方向)
 #define TRACK_WIDTH 300             // 横向轮距(左右平移方向)
 #define CENTER_GIMBAL_OFFSET_X 0    // 云台旋转中心距底盘几何中心的距离,前后方向,云台位于正中心时默认设为0
 #define CENTER_GIMBAL_OFFSET_Y 0    // 云台旋转中心距底盘几何中心的距离,左右方向,云台位于正中心时默认设为0
-#define RADIUS_WHEEL 60             // 轮子半径
-#define REDUCTION_RATIO_WHEEL 14.0f // 电机减速比,因为编码器量测的是转子的速度而不是输出轴的速度故需进行转换
+#define RADIUS_WHEEL 72.5f          // 2026-12-04 实车外径粗测约145 mm；后续以独立LIO复核有效滚动半径
+#define REDUCTION_RATIO_WHEEL 15.8f // 暂定传动比；实际值待落地标定，预计不低于15.8
 #define WHEEL_DIST_TO_CENTER  180
 
 #define KEYBOARD_CHASSIS_BASE_SPEED 500.0f
@@ -92,10 +97,11 @@ typedef enum
  */
 typedef enum
 {
-    CHASSIS_ZERO_FORCE = 0,    // 电流零输入
-    CHASSIS_ROTATE,            // 小陀螺模式
-    CHASSIS_NO_FOLLOW,         // 不跟随，允许全向平移
-    CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
+    CHASSIS_ZERO_FORCE = 0,     // 电流零输入
+    /* Wire value 1 is retired. Keep 2/3 stable for two-board compatibility. */
+    CHASSIS_NO_FOLLOW = 2,      // 不跟随，允许全向平移
+    CHASSIS_FOLLOW_GIMBAL_YAW = 3, // 跟随模式，底盘叠加角度环控制
+    CHASSIS_NAV_BODY = 4,       // 导航给出的底盘本体系速度，不做云台角旋转
 } chassis_mode_e;
 
 // 云台模式设置
@@ -103,7 +109,7 @@ typedef enum
 {
     GIMBAL_ZERO_FORCE = 0, // 电流零输入
     GIMBAL_FREE_MODE,      // 云台自由运动模式,即与底盘分离(底盘此时应为NO_FOLLOW)反馈值为电机total_angle;似乎可以改为全部用IMU数据?
-    GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
+    GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle
 } gimbal_mode_e;
 
 // 发射模式设置
@@ -164,7 +170,6 @@ typedef struct
 { // 云台角度控制
     float yaw;
     float pitch;
-    float chassis_rotate_wz;
     float yaw_vel;   // yaw 速度前馈(deg/s,视觉下发)
     float yaw_acc;   // yaw 加速度前馈(rad/s^2,视觉下发)
 
@@ -180,6 +185,7 @@ typedef struct
     friction_mode_e friction_mode;
     Bullet_Speed_e bullet_speed; // 弹速枚举
     uint8_t rest_heat;
+    uint8_t fire_request_sequence; // 本地结构保持与云台板含义一致
     float shoot_rate; // 连续发射的射频,unit per s,发/秒
 } Shoot_Ctrl_Cmd_s;
 

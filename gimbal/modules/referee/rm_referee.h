@@ -8,6 +8,10 @@
 #include "FreeRTOS.h"
 
 extern uint8_t UI_Seq;
+/* 0x0207 arrival metadata is a delayed validation label, not the physical
+ * muzzle epoch. It must not be used as the exit time without calibration. */
+extern volatile uint32_t referee_shoot_event_time_us;
+extern volatile uint32_t referee_shoot_event_generation;
 
 #pragma pack(1)
 typedef struct

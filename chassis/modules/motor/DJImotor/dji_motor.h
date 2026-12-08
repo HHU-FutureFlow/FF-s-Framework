@@ -40,6 +40,7 @@ typedef struct
 
     float total_angle;   // 总角度,注意方向
     int32_t total_round; // 总圈数,注意方向
+    int16_t raw_rpm, raw_current; // CAN原始值，供低延迟诊断/事件检测
 } DJI_Motor_Measure_s;
 
 /**
@@ -63,6 +64,8 @@ typedef struct
     DaemonInstance* daemon;
     uint32_t feed_cnt;
     float dt;
+    volatile uint32_t feedback_generation;
+    uint32_t feedback_time_us;
 } DJIMotorInstance;
 
 /**
@@ -81,6 +84,8 @@ typedef struct
  *
  * @return DJIMotorInstance*
  */
+uint32_t DJIMotorGetFeedback(DJIMotorInstance *,DJI_Motor_Measure_s *,uint32_t *time_us);
+uint32_t DJIMotorGetTransmission(DJIMotorInstance *,uint32_t *,uint32_t *,int16_t *);
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config);
 
 /**
@@ -105,6 +110,7 @@ void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback
  * @brief 该函数被motor_task调用运行在rtos上,motor_stask内通过osDelay()确定控制频率
  */
 void DJIMotorControl();
+uint8_t DJIMotorGetCommandEnqueue(DJIMotorInstance *motor,int16_t *code);
 
 /**
  * @brief 停止电机,注意不是将设定值设为零,而是直接给电机发送的电流值置零

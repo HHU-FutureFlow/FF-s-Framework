@@ -77,6 +77,10 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
+  /* Host diagnostic tools compare this immutable linked-image identity before
+     writing RAM by ELF symbol. No runtime code or communication is added. */
+  .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } >FLASH
+
   /* The program code and other data goes into FLASH */
   .text :
   {

@@ -1,0 +1,53 @@
+# Identification is not accepted yet. Do not deploy this candidate as a controller.
+model_status: LIVE_DIAGNOSTIC_NORMALIZED_BW50_NOT_PRODUCTION_VALIDATED
+deployment_status: FLASHED_AND_CAPTURED_REQUIRES_MODEL_FIX_AND_CROSS_CASE_AB
+input: signed_0x1ff_voltage_code_divided_by_25000
+equation: "omega_dot = input_acceleration_rad_s2 * drive - damping_per_s * omega + disturbance"
+# Values in drive units below preserve the former command amplitudes exactly.
+# 79.345703125 * 0.65536 = 52 rad/s^2 at the retained +/-16384-code limit.
+# They are not newly selected LQR weights or tuning results.
+compile_defaults:
+  YAW_IDENT_AMPLITUDE_CODE: 256.0
+  YAW_IDENT_MAX_CODE: 4096.0
+  YAW_INPUT_ACCELERATION_RAD_S2: 79.345703125
+  YAW_DAMPING_PER_S: 3.0
+  YAW_ACTUATOR_DELAY_S: 0.001  # Retained baseline value; pure physical actuator delay is NOT independently calibrated.
+  YAW_ALPHA_FF_MODE: 0.0 # 0 direct, 1 off, 2 low-pass. Direct avoids causal filter phase lag.
+  YAW_ALPHA_FF_TIME_CONSTANT_S: 0.005 # Retained only for optional diagnostics; unused in direct mode.
+  YAW_CTRL_TS_S: 0.001
+  YAW_ENCODER_FEEDBACK_MODE: 0.0 # Baseline until the next-session comparison.
+  YAW_RPM_RELATIVE_DELAY_S: 0.0 # UNMEASURED; mode 2 requires independent RX/encoder lag audit.
+  YAW_MOTOR_FEEDBACK_DELAY_S: 0.0 # UNMEASURED sample-to-RX; includes motor measurement and CAN return path.
+  YAW_BASE_MOTION_COMP_ENABLE: 0 # Diagnostic A/B switch; short-horizon chassis-IMU bridge only.
+  YAW_LQR_K_THETA: 31.507692308
+  # Latest live-validated world-IMU baseline.  Do not silently regenerate the
+  # pre-2026-11-19 1.096 value over the deployed 0.55 controller.
+  YAW_LQR_K_OMEGA: 0.55
+  YAW_LQR_KI: 0.0
+  YAW_LQR_INTEGRAL_LIMIT_RAD_S: 0.3
+  YAW_LQR_TAU_I_LIMIT_DRIVE: 0.05461333508
+  YAW_LQR_COND_INTEGRAL_ENABLE: 1
+  YAW_LQR_THETA_DEADBAND_RAD: 0.00005
+  YAW_LQR_TAU_COULOMB_DRIVE: 0.0436906688512
+  YAW_LQR_TAU_COULOMB_POS_DRIVE: 0.0436906688512
+  YAW_LQR_TAU_COULOMB_NEG_DRIVE: 0.065536
+  YAW_LQR_TAU_STATIC_POS_DRIVE: 0.0436906688512
+  YAW_LQR_TAU_STATIC_NEG_DRIVE: 0.065536
+  YAW_LQR_STRIBECK_VEL_RAD_S: 0.2
+  YAW_LQR_FRICTION_INTENT_GAIN: 0.0
+  YAW_LQR_COULOMB_SMOOTH_RAD_S: 0.5
+  YAW_ESO_ENABLE: 1
+  YAW_ESO_BANDWIDTH_RAD_S: 30.0
+  YAW_ESO_COMP_ENABLE: 1
+  YAW_ESO_COMP_GAIN: 1.0
+  YAW_ESO_COMP_LIMIT_DRIVE: 0.065536
+  YAW_ESO_OMEGA_GATE_RAD_S: 0.0
+  YAW_ESO_ALPHA_GATE_RAD_S2: 0.0
+  # Retain the last verified board-RAM baseline: +/-16384 code on the
+  # normalized 25000-code drive scale.  The wider range remains a separate
+  # explicit A/B candidate and must not silently become a compile default.
+  YAW_TORQUE_SOFT_LIMIT_DRIVE: 0.65536
+  YAW_TORQUE_MIN_DRIVE: -0.65536
+  YAW_TORQUE_MAX_DRIVE: 0.65536
+  YAW_TORQUE_SLEW_ENABLE: 0
+  YAW_TORQUE_SLEW_RATE_DRIVE_S: 166.666666667

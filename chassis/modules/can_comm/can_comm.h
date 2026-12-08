@@ -12,10 +12,10 @@
 #define CAN_COMM_H
 
 #include "bsp_can.h"
-#include "daemon.h"
 
 #define MX_CAN_COMM_COUNT 4 // 注意均衡负载,一条总线上不要挂载过多的外设
 
+#define CAN_COMM_FIRST_FRAGMENT_BYTES 7U /* first DLC is distinct from 8-byte continuations */
 #define CAN_COMM_MAX_BUFFSIZE 60 // 最大发送/接收字节数,如果不够可以增加此数值
 #define CAN_COMM_HEADER 's'      // 帧头
 #define CAN_COMM_TAIL 'e'        // 帧尾
@@ -40,7 +40,17 @@ typedef struct
     uint8_t cur_recv_len; // 当前已经接收到的数据长度(包括帧头帧尾datalen和校验和)
     uint8_t update_flag;  // 数据更新标志位,当接收到新数据时,会将此标志位置1,调用CANCommGet()后会将此标志位置0
 
-    DaemonInstance* comm_daemon;
+    volatile uint8_t has_valid_rx;
+    volatile uint32_t last_valid_rx_us;
+    uint32_t valid_timeout_us;
+    volatile uint32_t rx_generation;
+    uint32_t rx_first_us, last_fragment_us;
+    uint32_t assembly_first_us;
+    uint8_t pending_data[CAN_COMM_MAX_BUFFSIZE];
+    uint8_t pending, tx_offset, tx_active, age_offset, active_age_offset;
+    uint32_t pending_sample_us, active_sample_us, last_tx_us, tx_started_us;
+    uint8_t tx_started;
+
 } CANCommInstance;
 #pragma pack()
 
@@ -51,7 +61,6 @@ typedef struct
     uint8_t send_data_len;        // 发送数据长度
     uint8_t recv_data_len;        // 接收数据长度
 
-    uint16_t daemon_count; // 守护进程计数,用于初始化守护进程
 } CANComm_Init_Config_s;
 
 /**
@@ -89,4 +98,11 @@ void *CANCommGet(CANCommInstance *instance);
  */
 uint8_t CANCommIsOnline(CANCommInstance *instance);
 
+/* Producers publish a latest packet; the 1 kHz task drains without waiting.
+ * No ISR transmits, heap growth, ACK or wire sequence. age_offset=255 means none. */
+void CANCommSendStamped(CANCommInstance *, const void *, uint32_t sample_us, uint8_t age_offset);
+void CANCommService(void);
+extern volatile uint32_t dbg_aim_rx_assembly_us[256];
+extern volatile uint32_t dbg_aim_rx_assembly_write,dbg_aim_rx_assembly_count;
+uint32_t CANCommSnapshot(CANCommInstance *, void *data, uint32_t *first_us, uint32_t *complete_us);
 #endif // !CAN_COMM_H

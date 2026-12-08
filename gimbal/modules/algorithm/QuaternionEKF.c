@@ -15,6 +15,7 @@
  ******************************************************************************
  */
 #include "QuaternionEKF.h"
+#include "gravity_observation_filter.h"
 
 QEKF_INS_t QEKF_INS;
 
@@ -57,6 +58,8 @@ void IMU_QuaternionEKF_Init(float* init_quaternion,float process_noise1, float p
     QEKF_INS.ConvergeFlag = 0;
     QEKF_INS.ErrorCount = 0;
     QEKF_INS.UpdateCount = 0;
+    QEKF_INS.accel_vibration_energy = 0.0f;
+    QEKF_INS.gravity_observation_valid = 0;
     if (lambda > 1)
     {
         lambda = 1;
@@ -139,16 +142,30 @@ void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, 
     QEKF_INS.IMU_QuaternionEKF.F_data[19] = halfgydt;
     QEKF_INS.IMU_QuaternionEKF.F_data[20] = -halfgxdt;
 
-    // accel low pass filter,加速度过一下低通滤波平滑数据,降低撞击和异常的影响
-    if (QEKF_INS.UpdateCount == 0) // 如果是第一次进入,需要初始化低通滤波
+    /* The accelerometer measures gravity plus linear acceleration.  A running
+     * flywheel produced 6--13 m/s^2 on a physically stationary gimbal.  Do
+     * not normalize each vibration sample and treat it as a gravity vector:
+     * normalization is nonlinear and can create a slow attitude bias even
+     * when the vibration has zero mean.  The gyro still supplies the fast
+     * attitude prediction while gravity is filtered and quality checked. */
+    const uint8_t accel_finite = isfinite(ax) && isfinite(ay) && isfinite(az);
+    if (!accel_finite)
     {
-        QEKF_INS.Accel[0] = ax;
-        QEKF_INS.Accel[1] = ay;
-        QEKF_INS.Accel[2] = az;
+        ax = QEKF_INS.Accel[0];
+        ay = QEKF_INS.Accel[1];
+        az = QEKF_INS.Accel[2];
     }
-    QEKF_INS.Accel[0] = QEKF_INS.Accel[0] * QEKF_INS.accLPFcoef / (QEKF_INS.dt + QEKF_INS.accLPFcoef) + ax * QEKF_INS.dt / (QEKF_INS.dt + QEKF_INS.accLPFcoef);
-    QEKF_INS.Accel[1] = QEKF_INS.Accel[1] * QEKF_INS.accLPFcoef / (QEKF_INS.dt + QEKF_INS.accLPFcoef) + ay * QEKF_INS.dt / (QEKF_INS.dt + QEKF_INS.accLPFcoef);
-    QEKF_INS.Accel[2] = QEKF_INS.Accel[2] * QEKF_INS.accLPFcoef / (QEKF_INS.dt + QEKF_INS.accLPFcoef) + az * QEKF_INS.dt / (QEKF_INS.dt + QEKF_INS.accLPFcoef);
+    const float raw_accel[3] = {ax, ay, az};
+    /* The old body-frame LPF lagged true gravity by about its 80 ms time
+     * constant during continuous pitch motion. Transport first, then filter
+     * only the residual (vibration or non-gravity acceleration). */
+    const float vibration_sq = GravityObservationFilter(
+        QEKF_INS.Accel, QEKF_INS.Gyro, raw_accel, QEKF_INS.dt,
+        QEKF_INS.accLPFcoef, QEKF_INS.UpdateCount != 0);
+    const float quality_alpha = QEKF_INS.dt / (0.05f + QEKF_INS.dt);
+    QEKF_INS.accel_vibration_energy += quality_alpha *
+        (vibration_sq - QEKF_INS.accel_vibration_energy);
+
 
     // set z,单位化重力加速度向量
     accelInvNorm = invSqrt(QEKF_INS.Accel[0] * QEKF_INS.Accel[0] + QEKF_INS.Accel[1] * QEKF_INS.Accel[1] + QEKF_INS.Accel[2] * QEKF_INS.Accel[2]);
@@ -162,6 +179,10 @@ void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, 
                                         QEKF_INS.Gyro[1] * QEKF_INS.Gyro[1] +
                                         QEKF_INS.Gyro[2] * QEKF_INS.Gyro[2]);
     QEKF_INS.accl_norm = 1.0f / accelInvNorm;
+    QEKF_INS.gravity_observation_valid = accel_finite &&
+        QEKF_INS.UpdateCount != 0 &&
+        QEKF_INS.accel_vibration_energy < 0.64f &&
+        QEKF_INS.accl_norm > 9.31f && QEKF_INS.accl_norm < 10.31f;
 
     // 如果角速度小于阈值且加速度处于设定范围内,认为运动稳定,加速度可以用于修正角速度
     // 稍后在最后的姿态更新部分会利用StableFlag来确定
@@ -200,7 +221,12 @@ void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, 
     // 利用四元数反解欧拉角
     QEKF_INS.Yaw = atan2f(2.0f * (QEKF_INS.q[0] * QEKF_INS.q[3] + QEKF_INS.q[1] * QEKF_INS.q[2]), 2.0f * (QEKF_INS.q[0] * QEKF_INS.q[0] + QEKF_INS.q[1] * QEKF_INS.q[1]) - 1.0f) * 57.295779513f;
     QEKF_INS.Pitch = atan2f(2.0f * (QEKF_INS.q[0] * QEKF_INS.q[1] + QEKF_INS.q[2] * QEKF_INS.q[3]), 2.0f * (QEKF_INS.q[0] * QEKF_INS.q[0] + QEKF_INS.q[3] * QEKF_INS.q[3]) - 1.0f) * 57.295779513f;
-    QEKF_INS.Roll = asinf(-2.0f * (QEKF_INS.q[1] * QEKF_INS.q[3] - QEKF_INS.q[0] * QEKF_INS.q[2])) * 57.295779513f;
+    float roll_sin = -2.0f * (QEKF_INS.q[1] * QEKF_INS.q[3] - QEKF_INS.q[0] * QEKF_INS.q[2]);
+    if (roll_sin > 1.0f)
+        roll_sin = 1.0f;
+    else if (roll_sin < -1.0f)
+        roll_sin = -1.0f;
+    QEKF_INS.Roll = asinf(roll_sin) * 57.295779513f;
 
     // get Yaw total, yaw数据可能会超过360,处理一下方便其他功能使用(如小陀螺)
     if (QEKF_INS.Yaw - QEKF_INS.YawAngleLast > 180.0f)
@@ -323,6 +349,19 @@ static void IMU_QuaternionEKF_xhatUpdate(KalmanFilter_t *kf)
 {
     static float q0, q1, q2, q3;
 
+    if (!QEKF_INS.gravity_observation_valid)
+    {
+        // A non-gravity acceleration cannot correct pitch/roll or gyro bias.
+        // Preserve the gyro prediction and its covariance until the sensor
+        // again supplies a trustworthy gravity direction.
+        memcpy(kf->xhat_data, kf->xhatminus_data,
+               sizeof_float * kf->xhatSize);
+        memcpy(kf->P_data, kf->Pminus_data,
+               sizeof_float * kf->xhatSize * kf->xhatSize);
+        kf->SkipEq5 = TRUE;
+        return;
+    }
+
     kf->MatStatus = Matrix_Transpose(&kf->H, &kf->HT); // z|x => x|z
     kf->temp_matrix.numRows = kf->H.numRows;
     kf->temp_matrix.numCols = kf->Pminus.numCols;
@@ -350,7 +389,10 @@ static void IMU_QuaternionEKF_xhatUpdate(KalmanFilter_t *kf)
     // 计算预测值和各个轴的方向余弦
     for (uint8_t i = 0; i < 3; ++i)
     {
-        QEKF_INS.OrientationCosine[i] = acosf(fabsf(kf->temp_vector_data[i]));
+        float cosine = fabsf(kf->temp_vector_data[i]);
+        if (cosine > 1.0f)
+            cosine = 1.0f;
+        QEKF_INS.OrientationCosine[i] = acosf(cosine);
     }
 
     // 利用加速度计数据修正
@@ -481,9 +523,10 @@ static float invSqrt(float x)
 {
     float halfx = 0.5f * x;
     float y = x;
-    long i = *(long *)&y;
+    uint32_t i;
+    memcpy(&i, &y, sizeof(i));
     i = 0x5f375a86 - (i >> 1);
-    y = *(float *)&i;
+    memcpy(&y, &i, sizeof(y));
     y = y * (1.5f - (halfx * y * y));
     return y;
 }

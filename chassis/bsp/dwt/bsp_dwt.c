@@ -25,19 +25,19 @@ static uint64_t CYCCNT64;
  *       不过,使用dwt的初衷是定时不被中断/任务等因素影响,因此该实现仍然有其存在的意义
  *
  */
-static void DWT_CNT_Update(void)
+static uint64_t DWT_CNT_Update(void)
 {
-    static volatile uint8_t bit_locker = 0;
-    if (!bit_locker)
-    {
-        bit_locker = 1;
-        volatile uint32_t cnt_now = DWT->CYCCNT;
-        if (cnt_now < CYCCNT_LAST)
-            CYCCNT_RountCount++;
-
-        CYCCNT_LAST = DWT->CYCCNT;
-        bit_locker = 0;
-    }
+    /* One atomic snapshot for task/ISR callers. No division or logging while
+     * masked; a byte lock cannot protect an ISR preempting its owner. */
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    const uint32_t now = DWT->CYCCNT;
+    if (now < CYCCNT_LAST)
+        ++CYCCNT_RountCount;
+    CYCCNT_LAST = now;
+    const uint32_t rounds = CYCCNT_RountCount;
+    __set_PRIMASK(mask);
+    return ((uint64_t)rounds << 32) | now;
 }
 
 void DWT_Init(uint32_t CPU_Freq_mHz)
@@ -55,6 +55,7 @@ void DWT_Init(uint32_t CPU_Freq_mHz)
     CPU_FREQ_Hz_ms = CPU_FREQ_Hz / 1000;
     CPU_FREQ_Hz_us = CPU_FREQ_Hz / 1000000;
     CYCCNT_RountCount = 0;
+    CYCCNT_LAST = 0;
 
     DWT_CNT_Update();
 }
@@ -83,45 +84,27 @@ double DWT_GetDeltaT64(uint32_t *cnt_last)
 
 void DWT_SysTimeUpdate(void)
 {
-    volatile uint32_t cnt_now = DWT->CYCCNT;
-    static uint64_t CNT_TEMP1, CNT_TEMP2, CNT_TEMP3;
-
-    DWT_CNT_Update();
-
-    CYCCNT64 = (uint64_t)CYCCNT_RountCount * (uint64_t)UINT32_MAX + (uint64_t)cnt_now;
-    CNT_TEMP1 = CYCCNT64 / CPU_FREQ_Hz;
-    CNT_TEMP2 = CYCCNT64 - CNT_TEMP1 * CPU_FREQ_Hz;
-    SysTime.s = CNT_TEMP1;
-    SysTime.ms = CNT_TEMP2 / CPU_FREQ_Hz_ms;
-    CNT_TEMP3 = CNT_TEMP2 - SysTime.ms * CPU_FREQ_Hz_ms;
-    SysTime.us = CNT_TEMP3 / CPU_FREQ_Hz_us;
+    const uint64_t cycles = DWT_CNT_Update();
+    const uint64_t us = cycles / CPU_FREQ_Hz_us;
+    CYCCNT64 = cycles;
+    SysTime.s = us / 1000000U;
+    SysTime.ms = (us / 1000U) % 1000U;
+    SysTime.us = us % 1000U;
 }
 
 float DWT_GetTimeline_s(void)
 {
-    DWT_SysTimeUpdate();
-
-    float DWT_Timelinef32 = SysTime.s + SysTime.ms * 0.001f + SysTime.us * 0.000001f;
-
-    return DWT_Timelinef32;
+    return (float)((double)DWT_CNT_Update() / CPU_FREQ_Hz);
 }
 
 float DWT_GetTimeline_ms(void)
 {
-    DWT_SysTimeUpdate();
-
-    float DWT_Timelinef32 = SysTime.s * 1000 + SysTime.ms + SysTime.us * 0.001f;
-
-    return DWT_Timelinef32;
+    return (float)((double)DWT_CNT_Update() / CPU_FREQ_Hz_ms);
 }
 
 uint64_t DWT_GetTimeline_us(void)
 {
-    DWT_SysTimeUpdate();
-
-    uint64_t DWT_Timelinef32 = SysTime.s * 1000000 + SysTime.ms * 1000 + SysTime.us;
-
-    return DWT_Timelinef32;
+    return DWT_CNT_Update() / CPU_FREQ_Hz_us;
 }
 
 void DWT_Delay(float Delay)

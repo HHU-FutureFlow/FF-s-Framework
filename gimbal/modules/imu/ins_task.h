@@ -64,10 +64,29 @@ typedef struct
     float YawTotalAngle;
 
     uint8_t init;
+    uint8_t ready;
 } INS_t;
 
 /* 改动清单E: 开放 INS 全局实例, 供 sp_protocol 等模块读取云台板自身姿态反馈 */
 extern INS_t INS;
+
+/* Coherent local sample, published only after a complete INS update.
+ * The diagnostic members are copied from the same 1 kHz update as q/gyro;
+ * consumers must not combine separately sampled INS/EKF globals. */
+typedef struct
+{
+    float q[4];
+    float gyro[3];
+    float accel[3];
+    float gyro_bias[2];
+    float accel_norm;
+    float chi_square;
+    float adaptive_gain;
+    uint32_t time_us;
+    uint8_t stable;
+    uint8_t converged;
+} INS_KinematicSample;
+uint32_t INS_GetKinematicSample(INS_KinematicSample *out);
 
 /* 用于修正安装误差的参数 */
 typedef struct
@@ -86,6 +105,11 @@ typedef struct
  *
  */
 attitude_t *INS_Init(void);
+
+/* Returns the stable attitude storage address without touching the IMU
+ * hardware.  This lets controllers bind their feedback pointer during boot
+ * while the actual sensor is initialized later by the INS task. */
+attitude_t *INS_GetAttitudeStorage(void);
 
 /**
  * @brief 此函数放入实时系统中,以1kHz频率运行

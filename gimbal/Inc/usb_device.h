@@ -76,6 +76,9 @@
 
 /** USB Device initialization function. */
 void MX_USB_DEVICE_Init(void);
+/* Call at 100 ms cadence. It is inert while CDC is configured and only
+ * retries enumeration after a prolonged unconfigured state. */
+void USB_DEVICE_RecoveryService100ms(void);
 
 /*
  * -- Insert functions declaration here --

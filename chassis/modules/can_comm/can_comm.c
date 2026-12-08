@@ -4,6 +4,30 @@
 #include "crc8.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+volatile uint32_t dbg_yaw_rx_segments;
+volatile uint32_t dbg_yaw_rx_complete;
+volatile uint32_t dbg_yaw_rx_crc_fail;
+volatile uint32_t dbg_yaw_rx_length_fail;
+volatile uint32_t dbg_yaw_rx_tail_fail;
+volatile uint32_t dbg_yaw_rx_unframed;
+volatile uint32_t dbg_yaw_rx_header_while_partial;
+volatile uint32_t dbg_yaw_rx_last_time_us;
+volatile uint32_t dbg_aim_rx_assembly_us[256];
+volatile uint32_t dbg_aim_rx_assembly_write,dbg_aim_rx_assembly_count;
+#include "stm32f4xx_hal.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "gimbal_link.h"
+#include "gimbal_geometry_config.h"
+static CANCommInstance *links[MX_CAN_COMM_COUNT];
+static unsigned link_count;
+
+/* Offline bench diagnostics; do not alter transmit scheduling or payloads. */
+volatile uint32_t dbg_yaw_tx_commands;
+volatile uint32_t dbg_yaw_tx_segments_ok;
+volatile uint32_t dbg_yaw_tx_segments_failed;
+volatile uint32_t dbg_yaw_tx_last_start_ms;
+volatile uint32_t dbg_yaw_tx_max_start_gap_ms;
 
 /**
  * @brief 重置CAN comm的接收状态和buffer
@@ -23,65 +47,54 @@ static void CANCommResetRx(CANCommInstance *ins)
  *
  * @param _instance
  */
-static void CANCommRxCallback(CANInstance *_instance)
+static void CANCommRxCallback(CANInstance *instance)
 {
-    CANCommInstance *comm = (CANCommInstance *)_instance->id; // 注意写法,将can instance的id强制转换为CANCommInstance*类型
-
-    /* 当前接收状态判断 */
-    if (_instance->rx_buff[0] == CAN_COMM_HEADER && comm->recv_state == 0) // 之前尚未开始接收且此次包里第一个位置是帧头
-    {
-        if (_instance->rx_buff[1] == comm->recv_data_len) // 如果这一包里的datalen也等于我们设定接收长度(这是因为暂时不支持动态包长)
-        {
-            comm->recv_state = 1; // 设置接收状态为1,说明已经开始接收
-        }
-        else
-            return; // 直接跳过即可
+    CANCommInstance *comm=(CANCommInstance *)instance->id;
+    const uint32_t now=(uint32_t)DWT_GetTimeline_us();
+    const uint8_t first=instance->rx_len==CAN_COMM_FIRST_FRAGMENT_BYTES &&
+        instance->rx_buff[0]==CAN_COMM_HEADER && instance->rx_buff[1]==comm->recv_data_len;
+    const uint8_t diag=instance->rx_id==GIMBAL_AIM_ID;
+    if(diag)dbg_yaw_rx_segments++;
+    if(first) {
+        CANCommResetRx(comm);
+        comm->assembly_first_us=now;
+    } else if(!comm->cur_recv_len ||
+              (uint32_t)(now-comm->last_fragment_us)>=GIMBAL_LINK_PERIOD_US) {
+        CANCommResetRx(comm);
+        return;
     }
-
-    if (comm->recv_state) // 已经收到过帧头
-    {
-        // 如果已经接收到的长度加上当前一包的长度大于总buf len,说明接收错误
-        if (comm->cur_recv_len + _instance->rx_len > comm->recv_buf_len)
-        {
-            CANCommResetRx(comm);
-            return; // 重置状态然后返回
+    const unsigned remaining=comm->recv_buf_len-comm->cur_recv_len;
+    const unsigned expected=first?CAN_COMM_FIRST_FRAGMENT_BYTES:(remaining>8?8:remaining);
+    if(instance->rx_len!=expected) { CANCommResetRx(comm); return; }
+    memcpy(comm->raw_recvbuf+comm->cur_recv_len,instance->rx_buff,instance->rx_len);
+    comm->cur_recv_len+=instance->rx_len;
+    comm->last_fragment_us=now;
+    if(comm->cur_recv_len!=comm->recv_buf_len)return;
+    if(comm->raw_recvbuf[comm->recv_buf_len-1]==CAN_COMM_TAIL &&
+       comm->raw_recvbuf[comm->recv_buf_len-2]==crc_8(comm->raw_recvbuf+2,comm->recv_data_len)) {
+        memcpy(comm->unpacked_recv_data,comm->raw_recvbuf+2,comm->recv_data_len);
+        comm->rx_first_us=comm->assembly_first_us;
+        comm->last_valid_rx_us=now;
+        __DMB();
+        comm->rx_generation++;
+        comm->has_valid_rx=comm->update_flag=1;
+        if(diag) {
+            dbg_yaw_rx_complete++;dbg_yaw_rx_last_time_us=now;
+            dbg_aim_rx_assembly_us[dbg_aim_rx_assembly_write++&255U]=now-comm->assembly_first_us;
+            if(dbg_aim_rx_assembly_count<256U)dbg_aim_rx_assembly_count++;
         }
-
-        // 直接把当前接收到的数据接到buffer后面
-        memcpy(comm->raw_recvbuf + comm->cur_recv_len, _instance->rx_buff, _instance->rx_len);
-        comm->cur_recv_len += _instance->rx_len;
-
-        // 收完这一包以后刚好等于总buf len,说明已经收完了
-        if (comm->cur_recv_len == comm->recv_buf_len)
-        {
-            // 如果buff里本tail的位置等于CAN_COMM_TAIL
-            if (comm->raw_recvbuf[comm->recv_buf_len - 1] == CAN_COMM_TAIL)
-            { // 通过校验,复制数据到unpack_data中
-                if (comm->raw_recvbuf[comm->recv_buf_len - 2] == crc_8(comm->raw_recvbuf + 2, comm->recv_data_len))
-                { // 数据量大的话考虑使用DMA
-                    memcpy(comm->unpacked_recv_data, comm->raw_recvbuf + 2, comm->recv_data_len);
-                    comm->update_flag = 1;           // 数据更新flag置为1
-                    DaemonReload(comm->comm_daemon); // 重载daemon,避免数据更新后一直不被读取而导致数据更新不及时
-                }
-            }
-            CANCommResetRx(comm);
-            return; // 重置状态然后返回
-        }
-    }
-}
-
-static void CANCommLostCallback(void *cancomm)
-{
-    CANCommInstance *comm = (CANCommInstance *)cancomm;
+    } else if(diag)dbg_yaw_rx_crc_fail++;
     CANCommResetRx(comm);
-    LOGWARNING("[can_comm] can comm rx[%d] lost, reset rx state.", &comm->can_ins->rx_id);
 }
 
 CANCommInstance *CANCommInit(CANComm_Init_Config_s *comm_config)
 {
     CANCommInstance *ins = (CANCommInstance *)malloc(sizeof(CANCommInstance));
     memset(ins, 0, sizeof(CANCommInstance));
+    ins->valid_timeout_us = GIMBAL_COMMAND_TIMEOUT_US;
 
+    /* Registered schemas: aim31, pose20, drive21, loader9 envelope bytes.
+     * Their continuation tails are 8/5/6/2, never the first DLC 7. */
     ins->recv_data_len = comm_config->recv_data_len;
     ins->recv_buf_len = comm_config->recv_data_len + CAN_COMM_OFFSET_BYTES; // head + datalen + crc8 + tail
     ins->send_data_len = comm_config->send_data_len;
@@ -94,32 +107,100 @@ CANCommInstance *CANCommInit(CANComm_Init_Config_s *comm_config)
     comm_config->can_config.can_module_callback = CANCommRxCallback;
     ins->can_ins = CANRegister(&comm_config->can_config);
 
-    Daemon_Init_Config_s daemon_config = {
-        .callback = CANCommLostCallback,
-        .owner_id = (void *)ins,
-        .reload_count = comm_config->daemon_count,
-    };
-    ins->comm_daemon = DaemonRegister(&daemon_config);
+    links[link_count++] = ins;
+    if(ins->can_ins->tx_id==GIMBAL_AIM_ID || ins->can_ins->tx_id==GIMBAL_POSE_ID) {
+        /* Local ordering only: schedule the gimbal reference/pose before drive/loader. */
+        links[link_count-1]=links[0];links[0]=ins;
+    }
     return ins;
 }
 
-void CANCommSend(CANCommInstance *instance, uint8_t *data)
+void CANCommSendStamped(CANCommInstance *ins, const void *data,
+                        uint32_t sample_us, uint8_t age_offset)
 {
-    static uint8_t crc8;
-    static uint8_t send_len;
-    // 将data copy到raw_sendbuf中,计算crc8
-    memcpy(instance->raw_sendbuf + 2, data, instance->send_data_len);
-    crc8 = crc_8(data, instance->send_data_len);
-    instance->raw_sendbuf[2 + instance->send_data_len] = crc8;
+    /* Task-to-task publication: scheduler lock only; CAN RX/motor IRQs keep running. */
+    vTaskSuspendAll();
+    memcpy(ins->pending_data, data, ins->send_data_len);
+    ins->pending_sample_us = sample_us;
+    ins->age_offset = age_offset;
+    ins->pending = 1U;
+    xTaskResumeAll();
+}
 
-    // CAN单次发送最大为8字节,如果超过8字节,需要分包发送
-    for (size_t i = 0; i < instance->send_buf_len; i += 8)
-    { // 如果是最后一包,send len将会小于8,要修改CAN的txconf中的DLC位,调用bsp_can提供的接口即可
-        send_len = instance->send_buf_len - i >= 8 ? 8 : instance->send_buf_len - i;
-        CANSetDLC(instance->can_ins, send_len);
-        memcpy(instance->can_ins->tx_buff, instance->raw_sendbuf + i, send_len);
-        CANTransmit(instance->can_ins, 1);
+void CANCommSend(CANCommInstance *ins, uint8_t *data)
+{
+    CANCommSendStamped(ins, data, (uint32_t)DWT_GetTimeline_us(), 255U);
+}
+
+void CANCommService(void)
+{
+    const uint32_t now = (uint32_t)DWT_GetTimeline_us();
+    for (unsigned n = 0; n < link_count; ++n) {
+        CANCommInstance *ins = links[n];
+        /* An interrupted envelope is never continued after its publication period.
+         * The new header/CRC resynchronizes the receiver, including after bus-off. */
+        if (ins->tx_active && (uint32_t)(now-ins->tx_started_us) >= GIMBAL_LINK_PERIOD_US)
+            ins->tx_active = 0U;
+        /* Nothing has entered a mailbox yet: replace with the latest sample,
+         * rather than making recovery send a packet that waited behind congestion. */
+        if(ins->tx_active && !ins->tx_offset && ins->pending) ins->tx_active=0;
+        if (!ins->tx_active && ins->pending &&
+            (!ins->tx_started || (uint32_t)(now-ins->last_tx_us) >= GIMBAL_LINK_PERIOD_US)) {
+            const uint32_t age = now-ins->pending_sample_us;
+            /* Wire age has a finite range. Never silently wrap an old PVA into new data. */
+            if (ins->age_offset != 255U && age > UINT16_MAX) {
+                ins->pending = 0U;
+                continue;
+            }
+            memcpy(ins->raw_sendbuf+2, ins->pending_data, ins->send_data_len);
+            if (ins->age_offset != 255U) {
+                const uint16_t age_us = (uint16_t)age;
+                memcpy(ins->raw_sendbuf+2+ins->age_offset, &age_us, sizeof(age_us));
+            }
+            ins->raw_sendbuf[2+ins->send_data_len] = crc_8(ins->raw_sendbuf+2, ins->send_data_len);
+            ins->active_sample_us = ins->pending_sample_us;
+            ins->active_age_offset = ins->age_offset;
+            ins->pending = 0U;
+            ins->tx_offset = 0U;
+            ins->tx_active = 1U;
+            ins->tx_started_us = now;
+        }
+        if(ins->tx_active && !ins->tx_offset && ins->active_age_offset!=255U) {
+            const uint32_t age=now-ins->active_sample_us;
+            if(age>UINT16_MAX) { ins->tx_active=0; continue; }
+            const uint16_t age_us=(uint16_t)age;
+            memcpy(ins->raw_sendbuf+2+ins->active_age_offset,&age_us,sizeof(age_us));
+            ins->raw_sendbuf[2+ins->send_data_len]=crc_8(ins->raw_sendbuf+2,ins->send_data_len);
+        }
+        while (ins->tx_active) {
+            const uint8_t left = ins->send_buf_len-ins->tx_offset;
+            const uint8_t count = !ins->tx_offset ? CAN_COMM_FIRST_FRAGMENT_BYTES : (left > 8U ? 8U : left);
+            CANSetDLC(ins->can_ins, count);
+            memcpy(ins->can_ins->tx_buff, ins->raw_sendbuf+ins->tx_offset, count);
+            if (!CANTransmit(ins->can_ins, 0.0f)) break;
+            if (!ins->tx_offset) {
+                ins->last_tx_us = now;
+                ins->tx_started = 1U;
+            }
+            ins->tx_offset += count;
+            if (ins->tx_offset == ins->send_buf_len) ins->tx_active = 0U;
+        }
     }
+}
+
+uint32_t CANCommSnapshot(CANCommInstance *ins, void *data,
+                         uint32_t *first_us, uint32_t *complete_us)
+{
+    uint32_t generation;
+    do {
+        generation=ins->rx_generation;
+        __DMB();
+        memcpy(data,ins->unpacked_recv_data,ins->recv_data_len);
+        *first_us=ins->rx_first_us;
+        *complete_us=ins->last_valid_rx_us;
+        __DMB();
+    } while (generation != ins->rx_generation);
+    return generation;
 }
 
 void *CANCommGet(CANCommInstance *instance)
@@ -130,5 +211,8 @@ void *CANCommGet(CANCommInstance *instance)
 
 uint8_t CANCommIsOnline(CANCommInstance *instance)
 {
-    return DaemonIsOnline(instance->comm_daemon);
+    if (!instance->has_valid_rx)
+        return 0U;
+    const uint32_t received = instance->last_valid_rx_us;
+    return (uint32_t)((uint32_t)DWT_GetTimeline_us() - received) < instance->valid_timeout_us;
 }

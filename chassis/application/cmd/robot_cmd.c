@@ -12,6 +12,7 @@
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+#include "single_shot_contract.h"
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
@@ -33,6 +34,7 @@ static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反�
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
 static Vision_Send_s vision_send_data;  // 视觉发送数据
+static float manual_yaw_velocity_deg_s;
 
 static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
@@ -159,13 +161,14 @@ static void RemoteControlSet()
     // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
     if (switch_is_down(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[下],底盘跟随云台
     {
-        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.wz = 0.0f;
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     }
     else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[中],底盘和云台分离,底盘保持不转动
     {
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     }
 
     // 云台参数,确定云台控制数据
@@ -177,7 +180,21 @@ static void RemoteControlSet()
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 左侧开关[下],或底盘无视觉(视觉由云台板按SP协议消费),纯遥控器拨杆控制
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        gimbal_cmd_send.yaw += 0.02 * (float)rc_data[TEMP].rc.rocker_l_;
+        const float yaw_target_velocity_deg_s=abs(rc_data[TEMP].rc.rocker_l_)>20?
+            .2f*(float)rc_data[TEMP].rc.rocker_l_:0.0f;
+        const float max_velocity_step_deg_s=20.0f*RAD_2_DEGREE*.005f;
+        float velocity_step_deg_s=yaw_target_velocity_deg_s-manual_yaw_velocity_deg_s;
+        if(velocity_step_deg_s>max_velocity_step_deg_s)
+            velocity_step_deg_s=max_velocity_step_deg_s;
+        else if(velocity_step_deg_s< -max_velocity_step_deg_s)
+            velocity_step_deg_s= -max_velocity_step_deg_s;
+        manual_yaw_velocity_deg_s+=velocity_step_deg_s;
+        const float yaw_step_deg=manual_yaw_velocity_deg_s*.005f;
+        gimbal_cmd_send.yaw+=yaw_step_deg;
+        /* Manual input is a position integral only.  A nonzero velocity here
+         * would be expanded again by the 1 kHz reference consumer. */
+        gimbal_cmd_send.yaw_vel=yaw_step_deg/.005f;
+        gimbal_cmd_send.yaw_acc=0.0f;
         gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
     }
     // 云台软件限位
@@ -203,7 +220,7 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
-    shoot_cmd_send.shoot_rate = 8;
+    shoot_cmd_send.shoot_rate = CONTINUOUS_FIRE_RATE_HZ;
 }
 
 /**
@@ -318,7 +335,7 @@ static void MouseKeySet()
         shoot_cmd_send.shoot_mode = SHOOT_ON;
         shoot_cmd_send.friction_mode = FRICTION_ON;
         shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        shoot_cmd_send.shoot_rate = 8;
+        shoot_cmd_send.shoot_rate = CONTINUOUS_FIRE_RATE_HZ;
         keyboard_shoot_fire_active = 1;
     }
     else
@@ -381,6 +398,7 @@ void RobotCMDTask()
         RemoteControlSet();
     else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
         MouseKeySet();
+    if(!switch_is_down(rc_data[TEMP].rc.switch_left))manual_yaw_velocity_deg_s=0.0f;
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 

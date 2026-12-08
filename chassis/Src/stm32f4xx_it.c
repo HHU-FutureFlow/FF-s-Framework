@@ -461,6 +461,11 @@ void CAN2_RX0_IRQHandler(void)
   /* USER CODE END CAN2_RX0_IRQn 1 */
 }
 
+void CAN2_TX_IRQHandler(void)
+{
+    HAL_CAN_IRQHandler(&hcan2);
+}
+
 /**
   * @brief This function handles CAN2 RX1 interrupt.
   */

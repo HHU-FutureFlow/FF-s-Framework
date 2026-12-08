@@ -4,6 +4,8 @@
 #include "bsp_log.h"
 
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
+volatile uint32_t dbg_dji_feedback_length_reject_count;
+volatile uint32_t dbg_dji_feedback_encoder_reject_count;
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
 static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在control任务中遍历该指针数组进行pid计算
 
@@ -37,6 +39,7 @@ static CANInstance sender_assignment[10] = {
  *        flag的初始化在 MotorSenderGrouping()中进行
  */
 static uint8_t sender_enable_flag[10] = {0};
+static uint8_t sender_accepted[10];
 
 /**
  * @brief 根据电调/拨码开关上的ID,根据说明书的默认id分配方式计算发送ID和接收ID,
@@ -125,6 +128,9 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
  */
 static void DecodeDJIMotor(CANInstance *_instance)
 {
+    /* GM6020/C6x0 feedback is exactly eight bytes with a 13-bit encoder. */
+    if(_instance->rx_len!=8){dbg_dji_feedback_length_reject_count++;return;}
+    if(_instance->rx_buff[0]>=0x20U){dbg_dji_feedback_encoder_reject_count++;return;}
     // 这里对can instance的id进行了强制转换,从而获得电机的instance实例地址
     // _instance指针指向的id是对应电机instance的地址,通过强制转换为电机instance的指针,再通过->运算符访问电机的成员motor_measure,最后取地址获得指针
     uint8_t *rxbuff = _instance->rx_buff;
@@ -137,11 +143,13 @@ static void DecodeDJIMotor(CANInstance *_instance)
     // 解析数据并对电流和速度进行滤波,电机的反馈报文具体格式见电机说明手册
     measure->last_ecd = measure->ecd;
     measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
+    measure->raw_rpm=(int16_t)(rxbuff[2]<<8|rxbuff[3]);
+    measure->raw_current=(int16_t)(rxbuff[4]<<8|rxbuff[5]);
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;
     measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
-                         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));
+                         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)measure->raw_rpm;
     measure->real_current = (1.0f - CURRENT_SMOOTH_COEF) * measure->real_current +
-                            CURRENT_SMOOTH_COEF * (float)((int16_t)(rxbuff[4] << 8 | rxbuff[5]));
+                            CURRENT_SMOOTH_COEF * (float)measure->raw_current;
     measure->temperature = rxbuff[6];
 
     // 多圈角度计算,前提是假设两次采样间电机转过的角度小于180°,自己画个图就清楚计算过程了
@@ -150,6 +158,9 @@ static void DecodeDJIMotor(CANInstance *_instance)
     else if (measure->ecd - measure->last_ecd < -4096)
         measure->total_round++;
     measure->total_angle = measure->total_round * 360 + measure->angle_single_round;
+    motor->feedback_time_us=(uint32_t)DWT_GetTimeline_us();
+    __DMB();
+    motor->feedback_generation++;
 }
 
 static void DJIMotorLostCallback(void *motor_ptr)
@@ -294,11 +305,15 @@ void DJIMotorControl()
             pid_ref *= -1;
 
         // 获取最终输出
-        set = (int16_t)pid_ref;
-         if (motor->motor_type == GM6020)
+        if (motor->motor_type == GM6020)
         {
-            LIMIT_MIN_MAX(set, -16384, 16384);
+            /* GM6020 is a signed voltage command on 0x1FF/0x2FF.  The
+             * application may choose a smaller working range, but this
+             * protocol layer must not silently apply the C620 current-code
+             * limit of 16384. */
+            LIMIT_MIN_MAX(pid_ref, -30000.0f, 30000.0f);
         }
+        set = (int16_t)pid_ref;
 
         // 分组填入发送数据
         group = motor->sender_group;
@@ -316,7 +331,42 @@ void DJIMotorControl()
     {
         if (sender_enable_flag[i])
         {
-            CANTransmit(&sender_assignment[i], 1);
+            sender_accepted[i]=CANTransmitLatest(&sender_assignment[i]);
         }
     }
+}
+
+uint8_t DJIMotorGetCommandEnqueue(DJIMotorInstance *motor,int16_t *code)
+{
+    const unsigned group=motor->sender_group,offset=2U*motor->message_num;
+    const uint8_t *data=sender_assignment[group].tx_buff;
+    *code=(int16_t)((uint16_t)data[offset]<<8|data[offset+1]);
+    return sender_accepted[group];
+}
+
+uint32_t DJIMotorGetFeedback(DJIMotorInstance *motor,DJI_Motor_Measure_s *out,uint32_t *time_us) {
+    uint32_t generation;
+    do {
+        generation=motor->feedback_generation;
+        __DMB();
+        *out=motor->measure;
+        *time_us=motor->feedback_time_us;
+        __DMB();
+    } while(generation!=motor->feedback_generation);
+    return generation;
+}
+
+uint32_t DJIMotorGetTransmission(DJIMotorInstance *motor,uint32_t *submitted,
+                                uint32_t *completed,int16_t *code) {
+    CANInstance *sender=&sender_assignment[motor->sender_group];
+    uint32_t generation;
+    do {
+        generation=sender->tx_generation;
+        __DMB();
+        *submitted=sender->tx_submit_us;*completed=sender->tx_complete_us;
+        const unsigned offset=2U*motor->message_num;
+        *code=(int16_t)(sender->tx_completed_data[offset]<<8|sender->tx_completed_data[offset+1]);
+        __DMB();
+    } while(generation!=sender->tx_generation);
+    return generation;
 }

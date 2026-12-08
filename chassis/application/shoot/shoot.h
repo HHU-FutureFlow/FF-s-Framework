@@ -13,4 +13,7 @@ void ShootInit();
  */
 void ShootTask();
 
+/* 1 kHz local-only loader capture; no transport or logging in control path. */
+void ShootFastTraceTask(void);
+
 #endif // SHOOT_H

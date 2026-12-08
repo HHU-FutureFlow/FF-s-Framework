@@ -4,6 +4,8 @@
 #include "bsp_log.h"
 
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
+volatile uint32_t dbg_dji_feedback_length_reject_count;
+volatile uint32_t dbg_dji_feedback_encoder_reject_count;
 
 // ------------------- VarScope 调试观测变量 -------------------
 // 观测 pitch 电机(GM6020, hcan2, tx_id=1)最终下发 CAN 的电流命令(int16,
@@ -11,6 +13,16 @@ static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注
 // 后续 pitch 阻尼/摩擦前馈标定。非 static 全局 volatile, VarScope 直读;
 // 标定结束后可整段删除。
 volatile int16_t dbg_pitch_current_cmd = 0;
+volatile int16_t dbg_pitch_current_before_stop = 0;
+volatile uint8_t dbg_pitch_motor_stop_flag = 0;
+volatile uint8_t dbg_pitch_sender_group = 0xff;
+volatile uint8_t dbg_pitch_sender_slot = 0xff;
+volatile uint32_t dbg_pitch_motor_control_cycles = 0;
+volatile uint32_t dbg_dji_control_entries = 0;
+volatile uint32_t dbg_dji_control_exits = 0;
+volatile uint32_t dbg_dji_tx_before = 0;
+volatile uint32_t dbg_dji_tx_after = 0;
+volatile uint8_t dbg_dji_tx_group = 0xff;
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
 static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在control任务中遍历该指针数组进行pid计算
 
@@ -44,6 +56,7 @@ static CANInstance sender_assignment[10] = {
  *        flag的初始化在 MotorSenderGrouping()中进行
  */
 static uint8_t sender_enable_flag[10] = {0};
+static uint8_t sender_accepted[10];
 
 /**
  * @brief 根据电调/拨码开关上的ID,根据说明书的默认id分配方式计算发送ID和接收ID,
@@ -132,6 +145,9 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
  */
 static void DecodeDJIMotor(CANInstance *_instance)
 {
+    /* GM6020/C6x0 feedback is exactly eight bytes with a 13-bit encoder. */
+    if(_instance->rx_len!=8){dbg_dji_feedback_length_reject_count++;return;}
+    if(_instance->rx_buff[0]>=0x20U){dbg_dji_feedback_encoder_reject_count++;return;}
     // 这里对can instance的id进行了强制转换,从而获得电机的instance实例地址
     // _instance指针指向的id是对应电机instance的地址,通过强制转换为电机instance的指针,再通过->运算符访问电机的成员motor_measure,最后取地址获得指针
     uint8_t *rxbuff = _instance->rx_buff;
@@ -145,10 +161,12 @@ static void DecodeDJIMotor(CANInstance *_instance)
     measure->last_ecd = measure->ecd;
     measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;
+    measure->raw_speed_rpm = (int16_t)(rxbuff[2] << 8 | rxbuff[3]);
+    measure->raw_current = (int16_t)(rxbuff[4] << 8 | rxbuff[5]);
     measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
-                         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));
+                         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)measure->raw_speed_rpm;
     measure->real_current = (1.0f - CURRENT_SMOOTH_COEF) * measure->real_current +
-                            CURRENT_SMOOTH_COEF * (float)((int16_t)(rxbuff[4] << 8 | rxbuff[5]));
+                            CURRENT_SMOOTH_COEF * (float)measure->raw_current;
     measure->temperature = rxbuff[6];
 
     // 多圈角度计算,前提是假设两次采样间电机转过的角度小于180°,自己画个图就清楚计算过程了
@@ -157,6 +175,9 @@ static void DecodeDJIMotor(CANInstance *_instance)
     else if (measure->ecd - measure->last_ecd < -4096)
         measure->total_round++;
     measure->total_angle = measure->total_round * 360 + measure->angle_single_round;
+    motor->feedback_time_us=(uint32_t)DWT_GetTimeline_us();
+    __DMB();
+    motor->feedback_generation++;
 }
 
 static void DJIMotorLostCallback(void *motor_ptr)
@@ -243,6 +264,7 @@ void DJIMotorSetRef(DJIMotorInstance *motor, float ref)
 // 为所有电机实例计算三环PID,发送控制报文
 void DJIMotorControl()
 {
+    dbg_dji_control_entries++;
     // 直接保存一次指针引用从而减小访存的开销,同样可以提高可读性
     uint8_t group, num; // 电机组号和组内编号
     int16_t set;        // 电机控制CAN发送设定值
@@ -310,6 +332,18 @@ void DJIMotorControl()
         }
         set = (int16_t)pid_ref;
 
+        // Pitch is the first DJI motor registered by GimbalInit.  Observe the
+        // actual motor instance here, before and after stop gating, instead of
+        // relying on a CAN tx_id convention.
+        if (i == 0U && motor->motor_type == GM6020)
+        {
+            dbg_pitch_current_before_stop = set;
+            dbg_pitch_motor_stop_flag = (uint8_t)motor->stop_flag;
+            dbg_pitch_sender_group = motor->sender_group;
+            dbg_pitch_sender_slot = motor->message_num;
+            dbg_pitch_motor_control_cycles++;
+        }
+
         // 分组填入发送数据
         group = motor->sender_group;
         num = motor->message_num;
@@ -323,7 +357,7 @@ void DJIMotorControl()
         // VarScope 观测: pitch 电机(GM6020, hcan2, tx_id=1)最终下发 CAN 的电流命令,
         // 停止状态实际下发 0, 故观测值同步置 0
         // 链路: PID输出+前馈 -> GM6020 限幅 +-16384 -> int16 -> CAN tx_buff
-        if (motor->motor_can_instance->can_handle == &hcan2 && motor->motor_can_instance->tx_id == 1)
+        if (i == 0U && motor->motor_type == GM6020)
             dbg_pitch_current_cmd = (motor->stop_flag == MOTOR_STOP) ? 0 : set;
     }
 
@@ -332,7 +366,31 @@ void DJIMotorControl()
     {
         if (sender_enable_flag[i])
         {
-            CANTransmit(&sender_assignment[i], 1);
+            dbg_dji_tx_group = (uint8_t)i;
+            dbg_dji_tx_before++;
+            sender_accepted[i]=CANTransmitLatest(&sender_assignment[i]);
+            dbg_dji_tx_after++;
         }
     }
+    dbg_dji_control_exits++;
+}
+
+uint8_t DJIMotorGetCommandEnqueue(DJIMotorInstance *motor,int16_t *code)
+{
+    const unsigned group=motor->sender_group,offset=2U*motor->message_num;
+    const uint8_t *data=sender_assignment[group].tx_buff;
+    *code=(int16_t)((uint16_t)data[offset]<<8|data[offset+1]);
+    return sender_accepted[group];
+}
+
+uint32_t DJIMotorGetFeedback(DJIMotorInstance *motor,DJI_Motor_Measure_s *out,uint32_t *time_us) {
+    uint32_t generation;
+    do {
+        generation=motor->feedback_generation;
+        __DMB();
+        *out=motor->measure;
+        *time_us=motor->feedback_time_us;
+        __DMB();
+    } while(generation!=motor->feedback_generation);
+    return generation;
 }
