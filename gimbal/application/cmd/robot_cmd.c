@@ -32,12 +32,37 @@ static uint8_t yaw_test_last_key_count;
 // 裁判系统真实弹速反馈(m/s), 定义于 referee_task.c, 取值自裁判 0x0207 ShootData.bullet_speed
 extern volatile float dbg_bullet_speed;
 
-// VarScope 观测变量: 视觉SP下发 yaw 命令(deg) / 实际写入云台 yaw 目标(deg)
+// VarScope 观测变量: 视觉SP下发 yaw 命令(deg)
 volatile float dbg_vision_yaw_cmd = 0.0f;
-volatile float dbg_gimbal_yaw_ref = 0.0f;
-// VarScope 观测变量: 视觉SP下发 pitch 原始值(rad) / 取反转deg后的命令(deg)
+// VarScope 观测变量: 视觉SP mode(-1离线/NULL, 0待机, 1/2有效跟踪) / 原始yaw(rad)
+volatile float dbg_vision_mode = -1.0f;
+volatile float dbg_vision_yaw_raw = 0.0f;
+// VarScope 观测变量: 视觉SP下发 pitch 原始值(rad) / 按 VISION_PITCH_SIGN 变换后转deg的命令(deg)
 volatile float dbg_vision_pitch = 0.0f;
 volatile float dbg_vision_pitch_cmd = 0.0f;
+// VarScope 帧龄观测: 距上一帧有效视觉SP帧的毫秒数(正常在线 <=25ms, 持续增长=断链/卡帧)
+extern volatile uint32_t sp_rx_tick_ms;
+extern uint32_t HAL_GetTick(void);
+volatile float dbg_vision_frame_age_ms = 0.0f;
+// VarScope 实测接收频率桥接: 上位机→云台 SP 帧的实际到达频率 / 帧间隔 / 最坏间隔
+//  sp_rx_freq_hz     1s 窗口平均频率(Hz), 直接读这个就是"实际下发频率"
+//  sp_rx_dt_ms       相邻有效帧间隔(ms), 抖动/粘帧观察
+//  sp_rx_dt_max_ms   窗口内最大帧间隔(ms), 最坏丢帧观察
+extern volatile float sp_rx_freq_hz;
+extern volatile float sp_rx_dt_ms;
+extern volatile float sp_rx_dt_max_ms;
+extern volatile uint32_t sp_rx_frame_cnt;
+volatile float dbg_vision_rx_freq_hz = 0.0f;
+volatile float dbg_vision_rx_dt_ms = 0.0f;
+volatile float dbg_vision_rx_dt_max_ms = 0.0f;
+volatile uint32_t dbg_vision_rx_frame_cnt = 0;
+// VarScope 观测变量: 视觉SP下发 yaw 速度前馈(deg/s, 已按 VISION_YAW_SIGN 取反) / 加速度前馈(rad/s^2, 已取反)
+volatile float dbg_vision_yaw_vel = 0.0f;
+volatile float dbg_vision_yaw_acc = 0.0f;
+// VarScope 观测变量: 视觉SP下发 pitch 速度前馈(rad/s, 已按 VISION_PITCH_SIGN 变换, 当前 sign=+1)/ 加速度前馈(rad/s^2, 同)
+//   单位保持 rad 域(与云台速度环反馈 IMU Gyro 同域), 与 yaw 的 deg/s 不同, 不做 rad->deg 转换
+volatile float dbg_vision_pitch_vel = 0.0f;
+volatile float dbg_vision_pitch_acc = 0.0f;
 
 // VarScope 观测变量: 遥控器摇杆/拨轮原始值(桥接 rc_data[TEMP].rc.*, 用于验证中位残留)
 volatile float dbg_rc_rocker_l_ = 0.0f; // 左水平
@@ -433,6 +458,12 @@ static void VisionAimSet(void)
 {
     const SP_VisionToGimbal_t *rx_sp = SPProtocolGetRecv();
 
+    // VarScope 门控观测: 先记录 mode 与原始 yaw, 再走分支, 便于定位视觉"能收到但云台不动"
+    dbg_vision_mode = (rx_sp == NULL) ? -1.0f : (float)rx_sp->mode;
+    dbg_vision_yaw_raw = (rx_sp == NULL) ? 0.0f : rx_sp->yaw;
+    // VarScope 帧龄观测: 距上一帧有效视觉帧的毫秒数(HAL_GetTick - 帧到达时刻)
+    dbg_vision_frame_age_ms = (float)(HAL_GetTick() - sp_rx_tick_ms);
+
     // 掉帧/从未收到有效帧/视觉离线(Daemon 25ms 未喂狗)时云台保持上一周期目标, 掉帧不导致跳变;
     // 射击侧: 立即停止拨弹(load_mode=LOAD_STOP), 杜绝旧连发指令残留导致无差别出弹;
     // 摩擦轮保留当前状态(开火中掉线则继续预转, 不发射弹丸, 视觉重连后可立即出弹;
@@ -442,6 +473,12 @@ static void VisionAimSet(void)
         // 非视觉分支: 清零速度/加速度前馈防残留注入
         gimbal_cmd_send.yaw_vel = 0.0f;
         gimbal_cmd_send.yaw_acc = 0.0f;
+        dbg_vision_yaw_vel = 0.0f; // VarScope: 未收到有效帧/视觉离线, 前馈清零
+        dbg_vision_yaw_acc = 0.0f;
+        gimbal_cmd_send.pitch_vel = 0.0f; // pitch 视觉前馈同步清零(离线不得残留注入)
+        gimbal_cmd_send.pitch_acc = 0.0f;
+        dbg_vision_pitch_vel = 0.0f;
+        dbg_vision_pitch_acc = 0.0f;
         shoot_cmd_send.load_mode = LOAD_STOP;
         return;
     }
@@ -452,6 +489,12 @@ static void VisionAimSet(void)
         // 非视觉分支: 清零速度/加速度前馈防残留注入
         gimbal_cmd_send.yaw_vel = 0.0f;
         gimbal_cmd_send.yaw_acc = 0.0f;
+        dbg_vision_yaw_vel = 0.0f; // VarScope: 视觉 mode==0 不控制, 前馈清零
+        dbg_vision_yaw_acc = 0.0f;
+        gimbal_cmd_send.pitch_vel = 0.0f; // pitch 视觉前馈同步清零(待机不得残留注入)
+        gimbal_cmd_send.pitch_acc = 0.0f;
+        dbg_vision_pitch_vel = 0.0f;
+        dbg_vision_pitch_acc = 0.0f;
         return;
     }
 
@@ -461,9 +504,9 @@ static void VisionAimSet(void)
     //   mode==2: 云台跟随 + 开火(摩擦轮预转 + 拨弹连发, 射频 8 发/s);
     //   拨轮 dial 不再参与本分支(开火权移交上位机), 急停仍由 EmergencyHandler 保留.
     // yaw方向符号只在消费口取反(陀螺仪yaw坐标与视觉坐标系相反)
-    // pitch方向符号同样在消费口取反(实车验证: 装甲板在下但pitch上转, 命令方向反, 按 yaw 同法取反)
+    // pitch方向符号: 按实测改为不取反, 与 yaw 反号(视觉下发 pitch 与云台本地 pitch 同向)
     static const float VISION_YAW_SIGN = -1.0f;
-    static const float VISION_PITCH_SIGN = -1.0f;
+    static const float VISION_PITCH_SIGN = 1.0f;
 
     // yaw: 绝对目标(rad -> deg)直接下发, 由底盘板执行; 视觉已含当前姿态融合, 不再叠 INS
     gimbal_cmd_send.yaw = VISION_YAW_SIGN * rx_sp->yaw * RAD_2_DEGREE;
@@ -472,9 +515,25 @@ static void VisionAimSet(void)
     gimbal_cmd_send.yaw_vel = VISION_YAW_SIGN * rx_sp->yaw_vel * RAD_2_DEGREE;
     // yaw 加速度前馈: 视觉下发(rad/s^2) 原样透传, 经 0x350 送底盘电流前馈(K_ACC_YAW 待标定)
     gimbal_cmd_send.yaw_acc = VISION_YAW_SIGN * rx_sp->yaw_acc;
+    // VarScope: 记录实际下发的前馈量(与 gimbal_cmd_send 同源, 便于与底盘侧 dbg_yaw_ff_v_ref/dbg_yaw_ff_acc 对齐)
+    dbg_vision_yaw_vel = gimbal_cmd_send.yaw_vel; // deg/s(已取反)
+    dbg_vision_yaw_acc = gimbal_cmd_send.yaw_acc; // rad/s^2(已取反)
     // pitch: 绝对目标(rad -> deg)直接下发, 送云台角度环闭环; 不再叠 INS.Pitch
-    //        软件限幅由云台 app(gyro_fdb PITCH)统一处理; 方向按实车验证取反
+    //        软件限幅由云台 app(gyro_fdb PITCH)统一处理; 方向按 VISION_PITCH_SIGN(当前 +1, 不取反)
     gimbal_cmd_send.pitch = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;
+    // pitch 速度前馈: 视觉下发(rad/s) 原样透传, 不乘 RAD_2_DEGREE.
+    //   原因: 该前馈在云台板本地注入 pitch 速度环(SPEED_FEEDFORWARD), 而云台速度环反馈是
+    //   IMU Gyro(rad/s), 两者必须同域; yaw 前馈走底盘、底盘反馈 yaw_gyro 为 deg/s, 故只有
+    //   yaw 侧做 rad->deg 转换.
+    //   符号沿用 VISION_PITCH_SIGN, 与上面的 pitch 角度目标保持一致(同一坐标变换).
+    gimbal_cmd_send.pitch_vel = VISION_PITCH_SIGN * rx_sp->pitch_vel; // rad/s, 与云台速度环反馈 Gyro(rad/s) 同域, 不做 rad->deg
+    // pitch 加速度前馈: 视觉下发(rad/s^2) 原样透传, 由 gimbal app 乘 PITCH_FF_ACC_GAIN 并
+    //   门控/限幅后注入末端电流前馈(CURRENT_FEEDFORWARD), 同样不做 rad->deg.
+    gimbal_cmd_send.pitch_acc = VISION_PITCH_SIGN * rx_sp->pitch_acc; // rad/s^2, 供末端电流前馈
+    // VarScope: 记录实际下发的 pitch 前馈量(与 gimbal_cmd_send 同源, 便于与云台侧
+    //   dbg_pitch_ff_v_ref/dbg_pitch_ff_acc/dbg_pitch_speed_ff 对照).
+    dbg_vision_pitch_vel = gimbal_cmd_send.pitch_vel; // rad/s(已含 VISION_PITCH_SIGN)
+    dbg_vision_pitch_acc = gimbal_cmd_send.pitch_acc; // rad/s^2(已含 VISION_PITCH_SIGN)
     dbg_vision_pitch = rx_sp->pitch;                                                       // VarScope: 视觉SP下发pitch原始值(rad)
     dbg_vision_pitch_cmd = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;                // VarScope: 视觉SP下发pitch命令(deg)
 
@@ -521,6 +580,8 @@ static void EmergencyHandler()
     if (switch_is_up(rc_data[TEMP].rc.switch_right))
     {
         robot_state = ROBOT_READY;
+        // 右开关[上]: RemoteControlSet/MouseKeySet 分支均不写 gimbal_mode, 若不在此回写会保持零初始化值 GIMBAL_ZERO_FORCE(0), 使 0x350 下发 enable=0、底盘板 DJIMotorStop(yaw_motor) 致 yaw 完全无响应; 此处无条件回写(与 switch_left 无关), 让右[上]档也具备确定模式
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
         if (!switch_is_up(rc_data[TEMP].rc.switch_left))
             shoot_cmd_send.shoot_mode = SHOOT_ON;
         LOGINFO("[CMD] reinstate, robot ready");
@@ -579,6 +640,18 @@ void RobotCMDTask()
     else // 遥控器左侧开关状态为[中],视觉自瞄(触发源=左[中], 改动清单C)
         VisionAimSet();
 
+    // 非视觉档位兜底: 左开关离开[中]后 VisionAimSet 整段不再执行, gimbal_cmd_send 中上一帧
+    // 视觉下发的 pitch 速度/加速度前馈会永久残留 —— 云台侧 pitch_speed_ff / pitch_acc_ff 每拍
+    // 都按 gimbal_cmd_recv 重算, 残留值会表现为"没开视觉却在自动俯仰/持续压电流", 属安全隐患,
+    // 故在此统一清零(视觉档内由 VisionAimSet 的离线/mode==0 分支负责清零).
+    // 注: yaw_vel/yaw_acc 的同类残留属既有链路(云台板仅透传底盘, 由底盘侧 SP 超时机制清零),
+    //     不在本次 pitch 改动范围内, 未改动.
+    if (!switch_is_mid(rc_data[TEMP].rc.switch_left))
+    {
+        gimbal_cmd_send.pitch_vel = 0.0f;
+        gimbal_cmd_send.pitch_acc = 0.0f;
+    }
+
 #if YAW_STEP_TEST_ENABLE
     YawStepTestSet(switch_is_up(rc_data[TEMP].rc.switch_left));
 #endif
@@ -587,11 +660,14 @@ void RobotCMDTask()
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
-    // VarScope: 实际写入云台的 yaw 目标(deg), 每周期末端锁存最终值
-    dbg_gimbal_yaw_ref = -gimbal_cmd_send.yaw;
-
     // SP 协议上报模式仅由左开关[中]门控(视觉mode); 云台 gimbal_mode 由右开关决定, 两路不可混淆
     SPProtocolSetMode(switch_is_mid(rc_data[TEMP].rc.switch_left) ? 1 : 0);
+
+    // VarScope 桥接: 实测接收频率(无条件刷新, 与左开关档位无关, 便于任意模式下观测链路)
+    dbg_vision_rx_freq_hz = sp_rx_freq_hz;
+    dbg_vision_rx_dt_ms = sp_rx_dt_ms;
+    dbg_vision_rx_dt_max_ms = sp_rx_dt_max_ms;
+    dbg_vision_rx_frame_cnt = sp_rx_frame_cnt;
     // 弹速上报: 裁判系统已反馈真实弹速(>0.5 m/s)时上报真实值, 否则维持占位 15
     if (dbg_bullet_speed > 0.5f)
         SPProtocolSetBullet(dbg_bullet_speed, 0);

@@ -42,4 +42,11 @@ CANInstance *CANRegister(CAN_Init_Config_s *config);
 void CANSetDLC(CANInstance *_instance, uint8_t length);
 uint8_t CANTransmit(CANInstance *_instance, float timeout);
 
+/* ===== Bus-Off 保护（2026-11-06 新增）===== */
+void BSPCAN_BusOffRecover(void);
+extern volatile uint32_t can1_esr_state;
+extern volatile uint32_t can2_esr_state;
+extern volatile uint32_t can1_bus_off_reset_cnt;
+extern volatile uint32_t can2_bus_off_reset_cnt;
+
 #endif

@@ -33,6 +33,25 @@ volatile float dbg_loader_speed = 0.0f;    // 拨盘实测转速(底盘回传, d
 volatile float dbg_loader_cur = 0.0f;      // 拨盘实测电流(底盘回传)
 volatile float dbg_loader_cur_ref = 0.0f;  // 拨盘给定电流 ref(底盘回传)
 
+// ------------------- 摩擦轮转速在线覆盖通道(VarScope 经 SWD 改写 elf 符号, 免改宏重编译) -------------------
+// 用途: 调弹速时无需修改 FRICTION_SPEED_REF_* 宏再编译烧录, 直接在 VarScope 里写覆盖值即可生效。
+// 使用示例(按顺序操作):
+//   1) 先写 fric_speed_ovr_dps = 30000 (电机轴 deg/s, 两侧摩擦轮同号同值);
+//   2) 再置 fric_speed_ovr_en = 1 -> 下一周期 ShootTask 即以该值作为两侧摩擦轮目标转速;
+//   3) 通过 dbg_fric_speed_ovr_applied 确认实际生效值(0 表示当前未覆盖);
+//   4) 恢复默认: 置 fric_speed_ovr_en = 0, 目标转速重新由 FRICTION_SPEED_REF_* 宏决定, 无需断电重启。
+// 注意: 两侧电机的机械反向由 motor_reverse_flag 在 MotorInit 中处理, 此处覆盖值两侧同号同值, 不要自行取反。
+// 声明为非 static 的 volatile 全局: 保证符号进入 elf 供 VarScope 按名字定位, 且不会被编译器优化掉。
+volatile uint8_t fric_speed_ovr_en = 0;              // 1=启用在线转速覆盖; 0=按 FRICTION_SPEED_REF_* 宏运行
+volatile float   fric_speed_ovr_dps = 0.0f;          // 覆盖转速, 电机轴 deg/s(两侧摩擦轮同值)
+volatile float   dbg_fric_speed_ovr_applied = 0.0f;  // 实际生效的摩擦轮转速(0 表示未覆盖)
+
+/* 摩擦轮在线覆盖转速上限, 单位 deg/s(电机轴)
+ * 取值依据: 摩擦轮为 M3508, 空载最高约 9000 rpm ≈ 54000 deg/s;
+ *          取 55000 deg/s 在该量级上留少量裕量, 再高速度环必然饱和, 只会徒增电流与噪声;
+ *          现用最高档 FRICTION_SPEED_REF_30 = 46000 deg/s 落在限幅范围内, 覆盖通道不会误缩范围。 */
+#define FRIC_SPEED_OVR_MAX 55000.0f
+
 void ShootInit()
 {
     // 左摩擦轮
@@ -139,16 +158,42 @@ void ShootTask()
             DJIMotorSetRef(friction_l, FRICTION_SPEED_REF_30);
             DJIMotorSetRef(friction_r, FRICTION_SPEED_REF_30);
             break;
-        default: // 注释修正: 未接入裁判系统弹速时, 摩擦轮按 30m/s 档高速预转(40000 deg/s, 与 FRICTION_SPEED_REF_30 一致; 原注释'4000'有误, 不改转速逻辑)
-            DJIMotorSetRef(friction_l, 40000);
-            DJIMotorSetRef(friction_r, 40000);
+        default: // 未接入裁判系统弹速时, 摩擦轮按 30m/s 档预转; 改用宏而非硬编码, 与 case SMALL_AMU_30 保持一致, 避免改宏后上电预转转速脱钩
+            DJIMotorSetRef(friction_l, FRICTION_SPEED_REF_30);
+            DJIMotorSetRef(friction_r, FRICTION_SPEED_REF_30);
             break;
+        }
+
+        // ---- 在线转速覆盖: 位于 switch 之后, 覆盖上面按弹速档位设定的目标值 ----
+        // 生效条件: en=1 且写入值不是 NaN(NaN 自比较为假则跳过, 避免把 NaN 注入速度环; 不依赖 math.h);
+        //          ±Inf 会被下面的 clamp 收敛到 ±FRIC_SPEED_OVR_MAX。
+        // 两侧摩擦轮同号同值下发, 机械反向由 motor_reverse_flag 负责, 此处不做符号处理。
+        // en=0 时完全不进入, switch 设定的宏目标值保持原样, 原控制逻辑零改动。
+        if (fric_speed_ovr_en && (fric_speed_ovr_dps == fric_speed_ovr_dps))
+        {
+            float ovr_dps = fric_speed_ovr_dps;
+            if (ovr_dps > FRIC_SPEED_OVR_MAX)
+            {
+                ovr_dps = FRIC_SPEED_OVR_MAX;
+            }
+            if (ovr_dps < -FRIC_SPEED_OVR_MAX)
+            {
+                ovr_dps = -FRIC_SPEED_OVR_MAX;
+            }
+            DJIMotorSetRef(friction_l, ovr_dps);
+            DJIMotorSetRef(friction_r, ovr_dps);
+            dbg_fric_speed_ovr_applied = ovr_dps; // 记录实际生效值(已限幅)
+        }
+        else
+        {
+            dbg_fric_speed_ovr_applied = 0.0f; // 未覆盖
         }
     }
     else // 关闭摩擦轮
     {
         DJIMotorSetRef(friction_l, 0);
         DJIMotorSetRef(friction_r, 0);
+        dbg_fric_speed_ovr_applied = 0.0f; // 摩擦轮关闭: 目标恒为 0, 覆盖记录同步清零
     }
 
     // 开关弹舱盖

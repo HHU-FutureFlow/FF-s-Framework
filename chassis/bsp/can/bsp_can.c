@@ -61,11 +61,12 @@ static void CANAddFilter(CANInstance *_instance)
 static void CANServiceInit(void)
 {
     HAL_CAN_Start(&hcan1);
-    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
-    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO1_MSG_PENDING);
+    // [Bus-Off 保护] 激活 RX FIFO0/1 + 错误(Error)中断，2026-11-06
+    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_ERROR);
+    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
     HAL_CAN_Start(&hcan2);
-    HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO0_MSG_PENDING);
-    HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO1_MSG_PENDING);
+    HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_ERROR);
+    HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
 }
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
@@ -204,4 +205,53 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
     CANFIFOxCallback(hcan, CAN_RX_FIFO1);
+}
+
+/* ===== Bus-Off 保护（2026-11-06 新增）===== */
+
+/* 可观测全局变量：CAN 错误状态(ESR)与 Bus-Off 复位恢复次数，供 VarScope/调试读取 */
+volatile uint32_t can1_esr_state;
+volatile uint32_t can2_esr_state;
+volatile uint32_t can1_bus_off_reset_cnt;
+volatile uint32_t can2_bus_off_reset_cnt;
+
+/**
+  * @brief CAN 错误中断回调（需激活 CAN_IT_ERROR 并启用 SCE 中断）。
+  *        记录错误状态 ESR 到对应全局变量。
+  */
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1)
+    {
+        can1_esr_state = hcan->Instance->ESR;
+    }
+    else if (hcan->Instance == CAN2)
+    {
+        can2_esr_state = hcan->Instance->ESR;
+    }
+}
+
+/**
+  * @brief 主循环轮询：检测 CAN ESR 的 BOFF 位，若进入 Bus-Off 则 Stop 后重新 Start 复位恢复，
+  *        并累加复位次数。需在 HAL_CAN_Start 后重新激活收发与错误中断通知。
+  */
+void BSPCAN_BusOffRecover(void)
+{
+    if (hcan1.Instance->ESR & CAN_ESR_BOFF)
+    {
+        HAL_CAN_Stop(&hcan1);
+        HAL_CAN_ActivateNotification(&hcan1,
+                                     CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
+        HAL_CAN_Start(&hcan1);
+        can1_bus_off_reset_cnt++;
+    }
+
+    if (hcan2.Instance->ESR & CAN_ESR_BOFF)
+    {
+        HAL_CAN_Stop(&hcan2);
+        HAL_CAN_ActivateNotification(&hcan2,
+                                     CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
+        HAL_CAN_Start(&hcan2);
+        can2_bus_off_reset_cnt++;
+    }
 }

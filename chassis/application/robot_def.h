@@ -246,6 +246,18 @@ typedef struct
     float loader_current_ref;
 } Shoot_Upload_Data_s;
 
+/* 发射机构门控状态: 供 gimbal 的 yaw 开火偏置前馈判断"摩擦轮是否真的在开火", 由 shoot 应用周期更新 */
+typedef struct
+{
+    uint8_t can_online;   // 与云台板 CAN 通信是否在线
+    uint8_t fric_on;      // 摩擦轮开启指令(FRICTION_ON)
+    uint8_t loading;      // 正在拨弹(load_mode!=LOAD_STOP 且拨盘确实在转)
+    uint8_t fire_active;  // 综合: can_online && fric_on && loading
+    float loader_speed;   // 拨盘转速, 观测用
+} Shoot_Gate_s;
+
+extern Shoot_Gate_s shoot_gate; // 定义在 shoot.c, gimbal 侧只读使用
+
 typedef struct
 {
     uint16_t yaw_motor_single_round_angle;

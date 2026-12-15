@@ -63,6 +63,12 @@ typedef struct
     DaemonInstance* daemon;
     uint32_t feed_cnt;
     float dt;
+
+    // ---- PID 冻结保持(通信中断保护): freeze=1 时三环停止计算, 直接发送 freeze_out ----
+    // 用途: 0x350/遥控链路短暂丢帧时, IMU 反馈被冻结而目标不变, 若继续 1kHz 计算会积分饱和,
+    //       恢复瞬间大电流阶跃即超调. 冻结后保持中断前最后一拍电流码, 力矩不掉、积分不涨.
+    uint8_t pid_freeze;     // 1: 冻结(不累加积分/不更新输出); 0: 正常计算
+    float   pid_freeze_out; // 冻结期间保持发送的电流码(中断前最后一拍有效输出)
 } DJIMotorInstance;
 
 /**
@@ -118,6 +124,20 @@ void DJIMotorStop(DJIMotorInstance *motor);
  *
  */
 void DJIMotorEnable(DJIMotorInstance *motor);
+
+/**
+ * @brief 设置 PID 冻结保持标志(通信中断保护)
+ *        freeze=1: DJIMotorControl() 跳过三环计算, 直接发送中断前最后一拍电流码,
+ *                  积分不再累加, 力矩保持不掉力; freeze=0: 恢复正常计算.
+ *        建议解除冻结前先调用 DJIMotorResetPidState() 清积分, 避免恢复瞬间残留饱和输出.
+ */
+void DJIMotorSetPidFreeze(DJIMotorInstance *motor, uint8_t freeze);
+
+/**
+ * @brief 复位三环 PID 内部状态(积分 Iout/ITerm、微分历史、上拍输出)
+ *        用于通信恢复后软回接前清除残留积分, 消除"恢复瞬间大电流阶跃"造成的超调.
+ */
+void DJIMotorResetPidState(DJIMotorInstance *motor);
 
 /**
  * @brief 修改电机闭环目标(外层闭环)

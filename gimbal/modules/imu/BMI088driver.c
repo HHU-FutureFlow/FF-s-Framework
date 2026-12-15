@@ -229,10 +229,12 @@ void Calibrate_MPU_Offset(IMU_Data_t *bmi088)
              fabsf(bmi088->gNorm - 9.8f) > 0.5f ||
              gyroDiff[0] > 0.15f ||
              gyroDiff[1] > 0.15f ||
-             gyroDiff[2] > 0.15f ||
-             fabsf(bmi088->GyroOffset[0]) > 0.01f ||
-             fabsf(bmi088->GyroOffset[1]) > 0.01f ||
-             fabsf(bmi088->GyroOffset[2]) > 0.01f);
+             gyroDiff[2] > 0.15f);
+             /* 注: 原条件含 fabsf(GyroOffset)>0.01f(陀螺平均零偏绝对值判据),
+              * BMI088 零偏典型 ±0.05~0.5 dps, 静止平均必超 0.01f,
+              * 导致在线标定必然重试到 12s 超时回退离线参数;
+              * 已移除该结果校验判据, 保留静止判定(gNormDiff/gyroDiff/gNorm),
+              * 使上电标定真实生效并扣除含 z 轴在内的真实零偏 */
 
     bmi088->AccelScale = 9.81f / bmi088->gNorm;
 }

@@ -12,6 +12,7 @@
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
 #include "chassis.h"
 #include "gimbal.h"
+#include "bsp_can.h"   // [Bus-Off 保护] 2026-11-06
 #include "shoot.h"
 #endif
 
@@ -57,6 +58,7 @@ void RobotTask()
 #endif
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
+    BSPCAN_BusOffRecover();   // [Bus-Off 保护] 检测 CAN Bus-Off 并 Stop/Start 复位，2026-11-06
     ChassisTask();
     GimbalTask();
     ShootTask();

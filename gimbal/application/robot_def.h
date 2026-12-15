@@ -52,7 +52,7 @@
 
 #define FRICTION_SPEED_REF_15 5000.0f
 #define FRICTION_SPEED_REF_18 20000.0f
-#define FRICTION_SPEED_REF_30 40000.0f
+#define FRICTION_SPEED_REF_30 46000.0f
 
 
 
@@ -171,6 +171,14 @@ typedef struct
     float chassis_rotate_wz;
     float yaw_vel;   // yaw 速度前馈(deg/s,视觉下发)
     float yaw_acc;   // yaw 加速度前馈(rad/s^2,视觉下发)
+    // pitch 视觉前馈(与 yaw 同源, 由 VisionAimSet 消费后写入, 经消息中心透传 gimbal app):
+    //   pitch_vel: 云台板本地 pitch 速度环前馈(SPEED_FEEDFORWARD), 直接叠加到角度环输出(速度环给定);
+    //   pitch_acc: 视觉加速度, 由 gimbal app 乘增益并门控/限幅后作为末端电流前馈(CURRENT_FEEDFORWARD).
+    // 单位说明: 两者均为 rad/s、rad/s^2, 与云台速度环反馈(IMU Gyro, rad/s)同域, 故此处不做
+    //   rad->deg 转换 —— 这点与 yaw 不同: yaw 前馈发往底盘, 底盘速度环反馈 yaw_gyro 为 deg/s,
+    //   因此在 VisionAimSet 里乘了 RAD_2_DEGREE; pitch 前馈在云台板本地消费, 不做转换.
+    float pitch_vel; // pitch 速度前馈(rad/s, 视觉下发, 与云台速度环反馈 Gyro 同域, 不转 deg)
+    float pitch_acc; // pitch 加速度前馈(rad/s^2, 视觉下发, 用于末端电流前馈)
 
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;

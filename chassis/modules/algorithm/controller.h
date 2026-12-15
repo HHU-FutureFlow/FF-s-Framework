@@ -93,6 +93,9 @@ typedef struct
     uint32_t DWT_CNT;
     float dt;
 
+    float FrictionFF; // 小误差前馈输出量(>0 启用, 0 关闭保持原行为); |Err|<SmallErrThreshold 时叠加 sign(Err)*FrictionFF 克服摩擦加速对齐
+    float SmallErrThreshold; // 小误差前馈阈值(度/单位同Err, 0 关闭); 仅当 |Err|<该阈值 且 |Err|>DeadBand(死区内清零) 时生效
+
     PID_ErrorHandler_t ERRORHandler;
 } PIDInstance;
 

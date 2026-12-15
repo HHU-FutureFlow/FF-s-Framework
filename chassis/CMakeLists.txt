@@ -33,7 +33,7 @@ add_compile_options(-pipe ${MCU_FLAGS} -Wall -fmessage-length=0 # basic options
                     )
 add_link_options(-pipe ${MCU_FLAGS} -T${LINKER_SCRIPT} -Wl,--no-warn-rwx-segments # close RWX warning
                  -lm -lc -lnosys # lib options
-                 -Wl,--gc-sections -flto -specs=nano.specs -specs=nosys.specs # optimize options
+                 -Wl,--gc-sections -flto -specs=nano.specs -specs=nosys.specs # optimize options ([SWD调参] 恢复 -flto; 关闭后控制周期变长(采样 200Hz->170Hz)导致增益等效下降, 低速跟踪回退)
                  -Wl,-Map=${PROJECT_BINARY_DIR}/${PROJECT_NAME}.map -Wl,--cref -Wl,--print-memory-usage # map options
                  ) # if your executable is too large , try option '-s' to strip symbols
 
