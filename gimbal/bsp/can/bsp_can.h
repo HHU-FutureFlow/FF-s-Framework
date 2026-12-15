@@ -42,4 +42,9 @@ CANInstance *CANRegister(CAN_Init_Config_s *config);
 void CANSetDLC(CANInstance *_instance, uint8_t length);
 uint8_t CANTransmit(CANInstance *_instance, float timeout);
 
+// CAN Bus-Off 自愈: 主循环轮询 ESR.BOFF, 命中则 Stop/Start 复位外设(见 bsp_can.c 说明)
+void BSPCAN_BusOffRecover(void);
+extern volatile uint32_t can1_bus_off_reset_cnt; // CAN1 Bus-Off 复位次数(VarScope 观测)
+extern volatile uint32_t can2_bus_off_reset_cnt; // CAN2 Bus-Off 复位次数(VarScope 观测)
+
 #endif

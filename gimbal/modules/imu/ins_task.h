@@ -69,6 +69,13 @@ typedef struct
 /* 改动清单E: 开放 INS 全局实例, 供 sp_protocol 等模块读取云台板自身姿态反馈 */
 extern INS_t INS;
 
+/* 零偏/零位观测与上传补偿基准: 定义于 ins_task.c, 供 sp_protocol 上传前扣除零位 */
+extern volatile float dbg_gyro_bias[3];    // 陀螺零偏标定生效值(驱动 BMI088_Read 已减)
+extern volatile float dbg_ins_zero_q[4];   // 上电零位锚定四元数
+extern volatile float dbg_ins_zero_yaw;    // 零位欧拉角(度)
+extern volatile float dbg_ins_zero_pitch;
+extern volatile float dbg_ins_zero_roll;
+
 /* 用于修正安装误差的参数 */
 typedef struct
 {

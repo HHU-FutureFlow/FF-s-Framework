@@ -21,6 +21,14 @@
 #include "master_process.h"
 
 INS_t INS; // 开放为全局,供 sp_protocol(SP协议视觉上报)读取云台板自身反馈(见改动清单E)
+
+/* 零偏/零位观测变量(上电标定结果与零位锚定): 仅修正上传/解算数据, 不影响电机闭环 */
+volatile float dbg_gyro_bias[3] = {0.0f, 0.0f, 0.0f};        // 陀螺零偏标定生效值(驱动 BMI088_Read 已减)
+volatile float dbg_ins_zero_q[4] = {1.0f, 0.0f, 0.0f, 0.0f}; // 上电零位锚定四元数
+volatile float dbg_ins_zero_yaw = 0.0f;                      // 零位欧拉角(度)
+volatile float dbg_ins_zero_pitch = 0.0f;
+volatile float dbg_ins_zero_roll = 0.0f;
+
 static IMU_Param_t IMU_Param;
 static PIDInstance TempCtrl = {0};
 
@@ -88,6 +96,51 @@ attitude_t *INS_Init(void)
 
     while (BMI088Init(&hspi1, 1) != BMI088_NO_ERROR)
         ;
+    /* 上电陀螺零偏标定: 驱动 BMI088Init(calibrate=1) 已做 6000 次静止采样平均并减偏;
+     * 若其超时回退离线参数(判定: GyroOffset 与离线宏完全一致), 此处 400 次短采样兜底,
+     * 将残余零偏叠加进 GyroOffset, 保证 z 轴(yaw)零偏也被真实扣除, 消除静止漂移 */
+    {
+        static const float gyro_offline_ref[3] = {GxOFFSET, GyOFFSET, GzOFFSET};
+        uint8_t cali_failed = 1;
+        for (uint8_t i = 0; i < 3; ++i)
+            if (fabsf(BMI088.GyroOffset[i] - gyro_offline_ref[i]) > 1e-6f)
+                cali_failed = 0;
+        if (cali_failed)
+        {
+            float bias_acc[3] = {0.0f, 0.0f, 0.0f};
+            float bias_max[3] = {0.0f, 0.0f, 0.0f};
+            float bias_min[3] = {0.0f, 0.0f, 0.0f};
+            uint8_t stable = 1;
+            for (uint16_t i = 0; i < 400; ++i)
+            {
+                BMI088_Read(&BMI088);
+                for (uint8_t j = 0; j < 3; ++j)
+                {
+                    bias_acc[j] += BMI088.Gyro[j];
+                    if (i == 0)
+                    {
+                        bias_max[j] = BMI088.Gyro[j];
+                        bias_min[j] = BMI088.Gyro[j];
+                    }
+                    else
+                    {
+                        if (BMI088.Gyro[j] > bias_max[j]) bias_max[j] = BMI088.Gyro[j];
+                        if (BMI088.Gyro[j] < bias_min[j]) bias_min[j] = BMI088.Gyro[j];
+                    }
+                }
+                DWT_Delay(0.001);
+            }
+            for (uint8_t j = 0; j < 3; ++j)
+                if (bias_max[j] - bias_min[j] > 0.15f) stable = 0;
+            if (stable)
+                for (uint8_t j = 0; j < 3; ++j)
+                    BMI088.GyroOffset[j] += bias_acc[j] / 400.0f;
+        }
+    }
+    /* 暴露最终生效零偏观测(VarScope 实时刷新在 INS_Task 中) */
+    for (uint8_t i = 0; i < 3; ++i)
+        dbg_gyro_bias[i] = BMI088.GyroOffset[i];
+
     IMU_Param.scale[X] = 1;
     IMU_Param.scale[Y] = 1;
     IMU_Param.scale[Z] = 1;
@@ -98,6 +151,20 @@ attitude_t *INS_Init(void)
 
     float init_quaternion[4] = {0};
     InitQuaternion(init_quaternion);
+    /* 上电零位锚定: 初始四元数(Yaw=0, Pitch/Roll 由重力对齐)作为零位基准,
+     * sp_protocol 上传前做相对化(q_rel = q0^-1 * q), 消除初始固定偏角 */
+    {
+        float zero_q[4];
+        float zero_yaw, zero_pitch, zero_roll;
+        for (uint8_t i = 0; i < 4; ++i)
+            zero_q[i] = init_quaternion[i];
+        QuaternionToEularAngle(zero_q, &zero_yaw, &zero_pitch, &zero_roll);
+        for (uint8_t i = 0; i < 4; ++i)
+            dbg_ins_zero_q[i] = zero_q[i];
+        dbg_ins_zero_yaw = zero_yaw;
+        dbg_ins_zero_pitch = zero_pitch;
+        dbg_ins_zero_roll = zero_roll;
+    }
     IMU_QuaternionEKF_Init(init_quaternion, 10, 0.001, 1000000, 1, 0);
     // imu heat init
     PID_Init_Config_s config = {.MaxOut = 2000,
@@ -128,6 +195,11 @@ void INS_Task(void)
     if ((count % 1) == 0)
     {
         BMI088_Read(&BMI088);
+
+        /* 每周期刷新零偏观测, 与 BMI088_Read 实际减偏值保持一致 */
+        dbg_gyro_bias[0] = BMI088.GyroOffset[0];
+        dbg_gyro_bias[1] = BMI088.GyroOffset[1];
+        dbg_gyro_bias[2] = BMI088.GyroOffset[2];
 
         INS.Accel[X] = BMI088.Accel[X];
         INS.Accel[Y] = BMI088.Accel[Y];

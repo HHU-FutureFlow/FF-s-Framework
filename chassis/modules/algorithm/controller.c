@@ -191,10 +191,10 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
         // 输出限幅
         f_Output_Limit(pid);
     }
-    else // 进入死区, 则清空积分和输出
+    else // 进入死区, 则清空积分并清零输出
     {
-        pid->Output = 0;
         pid->ITerm = 0;
+        pid->Output = 0;
     }
 
     // 保存当前数据,用于下次计算

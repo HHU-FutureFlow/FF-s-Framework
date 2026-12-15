@@ -1,4 +1,5 @@
 #include "bsp_init.h"
+#include "bsp_can.h"   // BSPCAN_BusOffRecover: CAN Bus-Off 自愈
 #include "robot.h"
 #include "robot_def.h"
 #include "robot_task.h"
@@ -48,6 +49,7 @@ void RobotInit()
 void RobotTask()
 {
 #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+    BSPCAN_BusOffRecover();   // [Bus-Off 保护] 云台板 CAN 无自动退出(AutoBusOff=DISABLE), 此处轮询复位
     RobotCMDTask();
     GimbalTask();
     ShootTask();

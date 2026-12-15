@@ -20,6 +20,23 @@
 #include "daemon.h"
 #include "ins_task.h"
 
+/* ==================== 反馈上报方向符号 ==================== */
+/* yaw: 视觉坐标系与云台 yaw 同向, 上报保持原值不翻转(实车已验证 yaw 正常, 勿动) */
+#define SP_FB_YAW_SIGN (1.0f)
+/* pitch: 按实测需要翻转 */
+#define SP_FB_PITCH_SIGN (-1.0f)
+/* pitch 角速度单独一个符号: 轴与"云台 pitch"对齐后, 方向应直接与本地 pitch 速度环同源
+ * (本地 other_speed_feedback_ptr = Gyro[0], 见 gimbal.c:209), 故默认同向 +1 */
+#define SP_FB_PITCH_VEL_SIGN (1.0f)
+/* 四元数与 pitch 上报方向对齐:
+ * 视觉侧姿态角不是取 tx.yaw/tx.pitch, 而是由 q 重建旋转矩阵后取
+ *   gimbal_yaw   = atan2(R(1,0), R(0,0))
+ *   gimbal_pitch = atan2(-R(2,0), hypot(R(0,0), R(1,0)))
+ * 因此把 q_rel 的 x、y 分量取负(w 与 z 不变): 该变换下 R(0,0)、R(1,0) 不变(yaw 保持原样),
+ * 而 R(2,0) 取反(视觉 pitch 反号), 与 tx.pitch = SP_FB_PITCH_SIGN * rel_pitch 保持一致。
+ * 置 0 则恢复 q_rel 原样直传(此前视觉 pitch 反向漂的状态) */
+#define SP_FB_QUAT_PITCH_FLIP (1)
+
 /* ============================ CRC16(与视觉端一致) ============================ */
 /* CRC16/MODBUS 查表法: init=0xffff, 字节流小端存放, 计算范围不含 crc16 字段 */
 static const uint16_t SP_CRC16_TABLE[256] = {
@@ -85,21 +102,41 @@ void SPProtocolSend(void)
     tx.head[1] = 'P';
     tx.mode = sp_send_mode;
 
-    /* 四元数: INS.q 顺序即 [w,x,y,z], 与视觉端按 wxyz 读取一致, 直接填入
-     * 反馈源全部来自云台 C 板(FF 云台板 INS) */
-    tx.q[0] = INS.q[0];
-    tx.q[1] = INS.q[1];
-    tx.q[2] = INS.q[2];
-    tx.q[3] = INS.q[3];
+    /* 四元数零位锚定: 上传相对上电零位的 q_rel = q0^-1 * q,
+     * 消除上电初始姿态固定偏角(INS 初始 Yaw=0, 但 Pitch/Roll 由重力对齐可能非零).
+     * 仅修正上传数据, 不影响电机控制闭环(gimbal.c 仍用 INS.q 绝对姿态) */
+    {
+        float q0[4];
+        float q0i[4];
+        float q_rel[4];
+        for (uint8_t i = 0; i < 4; ++i)
+            q0[i] = dbg_ins_zero_q[i];
+        q0i[0] = q0[0]; q0i[1] = -q0[1]; q0i[2] = -q0[2]; q0i[3] = -q0[3];
+        q_rel[0] = q0i[0] * INS.q[0] - q0i[1] * INS.q[1] - q0i[2] * INS.q[2] - q0i[3] * INS.q[3];
+        q_rel[1] = q0i[0] * INS.q[1] + q0i[1] * INS.q[0] + q0i[2] * INS.q[3] - q0i[3] * INS.q[2];
+        q_rel[2] = q0i[0] * INS.q[2] - q0i[1] * INS.q[3] + q0i[2] * INS.q[0] + q0i[3] * INS.q[1];
+        q_rel[3] = q0i[0] * INS.q[3] + q0i[1] * INS.q[2] - q0i[2] * INS.q[1] + q0i[3] * INS.q[0];
+        tx.q[0] = q_rel[0];
+#if SP_FB_QUAT_PITCH_FLIP
+        /* 视觉 pitch 反号、yaw 保持: 仅 x/y 分量取负(见文件头 SP_FB_QUAT_PITCH_FLIP 说明) */
+        tx.q[1] = -q_rel[1];
+        tx.q[2] = -q_rel[2];
+#else
+        tx.q[1] = q_rel[1];
+        tx.q[2] = q_rel[2];
+#endif
+        tx.q[3] = q_rel[3];
 
-    /* 云台角度/角速度(rad, rad/s):
-     * INS.Yaw/Pitch 单位为度, 换算为弧度; Gyro 为 rad/s(轴约定:
-     * Gyro[2]=yaw 轴角速度, Gyro[1]=pitch 轴角速度).
-     * pitch 使用 INS.Pitch 与 FF 角度环(IMU Pitch)反馈同源 */
-    tx.yaw = INS.Yaw * 0.01745329252f;
-    tx.yaw_vel = INS.Gyro[2];
-    tx.pitch = INS.Pitch * 0.01745329252f;
-    tx.pitch_vel = INS.Gyro[1];
+        /* 欧拉角与 q_rel 保持一致(从相对四元数解算, 度→弧度);
+         * 角速度仍取已扣除零偏的 INS.Gyro(驱动层 BMI088_Read 已减 GyroOffset) */
+        float rel_yaw, rel_pitch, rel_roll;
+        QuaternionToEularAngle(q_rel, &rel_yaw, &rel_pitch, &rel_roll);
+        tx.yaw = SP_FB_YAW_SIGN * rel_yaw * 0.01745329252f;
+        tx.pitch = SP_FB_PITCH_SIGN * rel_pitch * 0.01745329252f;
+    }
+    tx.yaw_vel = SP_FB_YAW_SIGN * INS.Gyro[2];
+    /* pitch 角速度: 与本地 pitch 速度环同轴同源(Gyro[0]), 原实现取 Gyro[1] 是取错了轴 */
+    tx.pitch_vel = SP_FB_PITCH_VEL_SIGN * INS.Gyro[0];
 
     tx.bullet_speed = sp_bullet_speed;
     tx.bullet_count = sp_bullet_count;
@@ -116,6 +153,29 @@ static uint8_t *sp_usb_rx_buff_src;    // USB 接收缓冲指针(USBInit 返回)
 
 static uint8_t sp_rx_buff[sizeof(SP_VisionToGimbal_t)]; // 帧拼装缓冲
 static uint16_t sp_rx_idx = 0;                          // 已拼装字节数
+
+/* ===== VarScope 帧时间戳观测变量(纯观测, 不影响控制逻辑) =====
+ * 用途: 在 CLion Watches / VarScope 直接看视觉 SP 下发帧是否断链/卡帧
+ *  - sp_rx_tick_ms:    最近一帧有效帧到达时刻(HAL SysTick, 1ms)
+ *  - sp_rx_frame_cnt:  有效帧累计计数, 持续增长=有新帧; 停住=断链
+ *  - sp_rx_crc_err_cnt: CRC 校验失败计数, 持续增长=链路错帧/卡帧 */
+extern uint32_t HAL_GetTick(void);
+volatile uint32_t sp_rx_tick_ms    = 0;
+volatile uint32_t sp_rx_frame_cnt  = 0;
+volatile uint32_t sp_rx_crc_err_cnt = 0;
+
+/* ===== 实测接收频率观测(纯观测, 不影响控制逻辑) =====
+ *  - sp_rx_freq_hz: 1s 滑动窗口平均接收频率(Hz), 最直观的"上位机实际下发频率"
+ *  - sp_rx_dt_ms:   相邻两帧有效帧的间隔(ms), 瞬时值, 抖动用来看断帧/粘帧
+ *  - sp_rx_dt_max_ms: 自上次清零以来最大帧间隔, 用来看最坏丢帧
+ * 说明: HAL_GetTick 为 1ms 精度, 帧率 <=500Hz(间隔>=2ms)时读数可信;
+ *       若上位机跑到 1kHz 级别, 1ms 量化误差会偏大, 需改用 DWT 计时 */
+volatile float sp_rx_freq_hz    = 0.0f;
+volatile float sp_rx_dt_ms      = 0.0f;
+volatile float sp_rx_dt_max_ms  = 0.0f;
+static uint32_t sp_rx_last_tick = 0;      // 上一帧到达时刻
+static uint32_t sp_rx_win_start_tick = 0; // 统计窗口起点
+static uint32_t sp_rx_win_cnt = 0;        // 窗口内有效帧数
 
 /* USB 中断上下文调用: 逐字节找 'S','P' 帧头, 凑满整帧后校验 */
 static void SPParseVision(uint16_t recv_len)
@@ -150,7 +210,44 @@ static void SPParseVision(uint16_t recv_len)
                     for (j = 0; j < sizeof(sp_rx); j++)
                         ((uint8_t *)&sp_rx)[j] = sp_rx_buff[j];
                     sp_rx_valid = 1;
+
+                    /* ---- 实测接收频率统计(中断上下文, 纯观测) ---- */
+                    {
+                        uint32_t now = HAL_GetTick();
+                        if (sp_rx_last_tick != 0u)
+                        {
+                            float dt = (float)(now - sp_rx_last_tick);
+                            sp_rx_dt_ms = dt;
+                            if (dt > sp_rx_dt_max_ms)
+                                sp_rx_dt_max_ms = dt;
+                        }
+                        sp_rx_last_tick = now;
+                        sp_rx_tick_ms = now;  /* VarScope: 记录本帧到达时刻 */
+                        sp_rx_frame_cnt++;    /* VarScope: 有效帧计数 */
+
+                        /* 1s 窗口平均频率: 窗口满才更新, 避免半窗读数偏低 */
+                        if (sp_rx_win_start_tick == 0u)
+                        {
+                            sp_rx_win_start_tick = now;
+                            sp_rx_win_cnt = 0;
+                        }
+                        sp_rx_win_cnt++;
+                        {
+                            uint32_t win = now - sp_rx_win_start_tick;
+                            if (win >= 1000u)
+                            {
+                                sp_rx_freq_hz = (float)sp_rx_win_cnt * 1000.0f / (float)win;
+                                sp_rx_win_start_tick = now;
+                                sp_rx_win_cnt = 0;
+                                sp_rx_dt_max_ms = sp_rx_dt_ms; /* 窗口滚动后重置最大值 */
+                            }
+                        }
+                    }
                     DaemonReload(sp_daemon);
+                }
+                else
+                {
+                    sp_rx_crc_err_cnt++; /* VarScope: CRC 失败帧计数 */
                 }
             }
         }

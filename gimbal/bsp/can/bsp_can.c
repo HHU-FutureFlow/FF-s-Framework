@@ -205,3 +205,36 @@ void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
     CANFIFOxCallback(hcan, CAN_RX_FIFO1);
 }
+
+/* ======================= CAN Bus-Off 自愈(云台板) ========================
+ * 背景: can.c 中 CAN1/CAN2 的 AutoBusOff 均为 DISABLE, 即 MCU 不会自动退出 Bus-Off.
+ *   一旦错误计数超标进入 Bus-Off, CAN 外设停止收发, 云台板将永久停发 0x350
+ *   (yaw 控制帧), 底盘侧表现为 yaw_can_rx_ok 恒 0 + yaw 电机停机, 且只能断电重启恢复.
+ * 处理: 主循环 200Hz 轮询 ESR.BOFF, 命中则 Stop -> 重挂收发/错误中断 -> Start,
+ *   使外设重新参与仲裁, 在检测到 128×11 个隐性位后即可自动退出 Bus-Off.
+ * 观测: can1_bus_off_reset_cnt / can2_bus_off_reset_cnt 恒 0 表示从未 Bus-Off;
+ *   非 0 且持续增长 => 总线硬件层问题(终端电阻/线束/共地/波特率不一致).
+ * ====================================================================== */
+volatile uint32_t can1_bus_off_reset_cnt = 0;
+volatile uint32_t can2_bus_off_reset_cnt = 0;
+
+void BSPCAN_BusOffRecover(void)
+{
+    if (hcan1.Instance->ESR & CAN_ESR_BOFF)
+    {
+        HAL_CAN_Stop(&hcan1);
+        HAL_CAN_ActivateNotification(&hcan1,
+                                     CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
+        HAL_CAN_Start(&hcan1);
+        can1_bus_off_reset_cnt++;
+    }
+
+    if (hcan2.Instance->ESR & CAN_ESR_BOFF)
+    {
+        HAL_CAN_Stop(&hcan2);
+        HAL_CAN_ActivateNotification(&hcan2,
+                                     CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING | CAN_IT_ERROR);
+        HAL_CAN_Start(&hcan2);
+        can2_bus_off_reset_cnt++;
+    }
+}

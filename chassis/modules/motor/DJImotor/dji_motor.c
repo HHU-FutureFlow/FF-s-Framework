@@ -2,6 +2,7 @@
 #include "general_def.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+#include <math.h> // [yaw 电流观测] fabsf
 
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
@@ -14,10 +15,11 @@ static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在co
  * @note  因为只用于发送,所以不需要在bsp_can中注册
  *
  * C610(m2006)/C620(m3508):0x1ff,0x200;
- * GM6020:0x1ff,0x2ff
+ * GM6020 电压控制:0x1ff,0x2ff  (值域 ±30000)
+ * GM6020 电流控制:0x1fe,0x2fe  (值域 ±16384, 需固件>=1.0.11.2 并在 RoboMaster Assistant 中打开电流环开关)
  * 反馈(rx_id): GM6020: 0x204+id ; C610/C620: 0x200+id
- * can1: [0]:0x1FF,[1]:0x200,[2]:0x2FF
- * can2: [3]:0x1FF,[4]:0x200,[5]:0x2FF
+ * can1: [0]:0x1FF,[1]:0x200,[2]:0x2FF,[6]:0x1FE,[8]:0x2FE
+ * can2: [3]:0x1FF,[4]:0x200,[5]:0x2FF,[7]:0x1FE,[9]:0x2FE
  */
 static CANInstance sender_assignment[10] = {
     [0] = {.can_handle = &hcan1, .txconf.StdId = 0x1ff, .txconf.IDE = CAN_ID_STD, .txconf.RTR = CAN_RTR_DATA, .txconf.DLC = 0x08, .tx_buff = {0}},
@@ -37,6 +39,22 @@ static CANInstance sender_assignment[10] = {
  *        flag的初始化在 MotorSenderGrouping()中进行
  */
 static uint8_t sender_enable_flag[10] = {0};
+
+// [yaw 电流观测] VarScope 观测: 仅 GM6020(yaw) 电机写入, 不影响其他电机分支
+volatile float dbg_yaw_current_ref = 0.0f;  // yaw 最终电流指令(限幅后 int16 set 转 float)
+volatile float dbg_yaw_current_peak = 0.0f; // yaw 电流指令峰值(逐周期 fabsf 捕获, 保留历史最大值)
+
+// [yaw CAN 发送观测] 发给 yaw 电机(GM6020)的 CAN 帧发送统计
+// dbg_yaw_can_tx_cnt  发送成功计数(每周期 +1, 200Hz 下应 ~200/s), 停增=帧未发出
+// dbg_yaw_can_tx_fail 发送失败计数(CANTransmit 返回 0: mailbox 满/bus busy, bsp_can 已 LOGWARNING)
+// dbg_yaw_tx_group    yaw 电机所在发送组号(每周期由 GM6020 分支刷新, 仅内部统计用)
+volatile uint32_t dbg_yaw_can_tx_cnt = 0;
+volatile uint32_t dbg_yaw_can_tx_fail = 0;
+volatile uint8_t  dbg_yaw_tx_group = 0xFF;
+// [yaw 限幅观测] 当前 yaw 控制帧允许的最大码值: 30000=电压帧(0x1FF/0x2FF), 16384=电流帧(0x1FE/0x2FE)
+volatile float    dbg_yaw_tx_cap = 0.0f;
+// [yaw 帧观测] yaw 实际写入的控制帧标准ID, VarScope 应看到 0x1FF(511); 若是 0x1FE(510) 说明仍在电流帧分支
+volatile uint16_t dbg_yaw_frame_id = 0;
 
 /**
  * @brief 根据电调/拨码开关上的ID,根据说明书的默认id分配方式计算发送ID和接收ID,
@@ -86,7 +104,20 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
         if (motor_id < 4)
         {
             motor_send_num = motor_id;
-            motor_grouping = config->can_handle == &hcan1 ? 0 : 3;
+            if (config->can_handle == &hcan1)
+            {
+                // hcan1 GM6020(ID 2/3/4, motor_id=1/2/3) 走槽位0(hcan1+0x1FF 电压控制帧)
+                motor_grouping = 0;
+            }
+            else // hcan2
+            {
+                // hcan2: yaw(GM6020 ID=1, motor_id=0) 走槽位7(hcan2+0x1FE 电流控制帧 ±16384↔±3A)
+                // 【前置条件·必须满足】该电机须已用 RoboMaster Assistant(>=2.7) + 固件(>=1.0.11.2) 打开"电流环"开关,
+                // 否则驱动器直接丢弃 0x1FE 整帧: 帧照发(tx_cnt 增长, fail=0)、电流指令打满 16384, 但电机零转矩、
+                // speed_aps=0、real_current 仅几十 mA(约 -40~-60). 换电机/刷固件/恢复出厂后须重新确认该开关.
+                // 其余 hcan2 GM6020(ID 2/3/4) 走槽位3(hcan2+0x1FF 电压控制帧)
+                motor_grouping = (motor_id == 0) ? 7 : 3;
+            }
         }
         else
         {
@@ -256,6 +287,26 @@ void DJIMotorControl()
         if (motor_setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
             pid_ref *= -1; // 设置反转
 
+        // ---- PID 冻结保持(通信中断保护) ----
+        // 链路短暂丢帧时, IMU 角度/陀螺反馈被冻结成常数, 但本函数仍以 1kHz 运行:
+        // 若继续计算, 速度环会拿冻结反馈持续积分直至 MaxOut 饱和, 恢复瞬间大电流阶跃即超调.
+        // 冻结期间直接发送中断前最后一拍电流码: 力矩保持(不掉力)、积分不增长、恢复无冲击.
+        if (motor->pid_freeze)
+        {
+            set = (int16_t)motor->pid_freeze_out;
+            if (motor->motor_type == GM6020)
+                dbg_yaw_current_ref = (float)set; // [yaw 电流观测] 冻结期间同样记录实际发送电流
+
+            group = motor->sender_group;
+            num = motor->message_num;
+            sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);
+            sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff);
+
+            if (motor->stop_flag == MOTOR_STOP)
+                memset(sender_assignment[group].tx_buff + 2 * num, 0, sizeof(uint16_t));
+            continue;
+        }
+
         // pid_ref会顺次通过被启用的闭环充当数据的载体
         // 计算位置环,只有启用位置环且外层闭环为位置时会计算速度环输出
         if ((motor_setting->close_loop_type & ANGLE_LOOP) && motor_setting->outer_loop_type == ANGLE_LOOP)
@@ -297,8 +348,24 @@ void DJIMotorControl()
         set = (int16_t)pid_ref;
          if (motor->motor_type == GM6020)
         {
-            LIMIT_MIN_MAX(set, -16384, 16384);
+            // 限幅按实际控制帧类型决定: 电压帧(0x1FF/0x2FF)±30000, 电流帧(0x1FE/0x2FE)±16384
+            int16_t gm_cap = (motor->sender_group == 6 || motor->sender_group == 7 ||
+                              motor->sender_group == 8 || motor->sender_group == 9)
+                                 ? 16384
+                                 : 30000;
+            dbg_yaw_tx_group = motor->sender_group;                  // [yaw CAN 发送观测] 记录 yaw 所在发送组
+            dbg_yaw_tx_cap = (float)gm_cap;                          // [yaw 限幅观测] 当前帧类型对应上限
+            dbg_yaw_frame_id = sender_assignment[motor->sender_group].txconf.StdId; // [yaw 帧观测] 实际控制帧 ID
+            dbg_yaw_current_ref = pid_ref; // [yaw 电流观测] 限幅前电流指令(float)
+            LIMIT_MIN_MAX(set, -gm_cap, gm_cap);
+            dbg_yaw_current_ref = (float)set; // [yaw 电流观测] 限幅后最终发送电流指令(int16 set)
+            dbg_yaw_current_peak = fabsf(dbg_yaw_current_ref) > dbg_yaw_current_peak
+                                       ? fabsf(dbg_yaw_current_ref)
+                                       : dbg_yaw_current_peak; // [yaw 电流观测] 逐周期峰值捕获
         }
+
+        // 保存本拍有效输出: 通信中断(pid_freeze)时用它保持最后一拍电流, 力矩不掉
+        motor->pid_freeze_out = (float)set;
 
         // 分组填入发送数据
         group = motor->sender_group;
@@ -316,7 +383,57 @@ void DJIMotorControl()
     {
         if (sender_enable_flag[i])
         {
-            CANTransmit(&sender_assignment[i], 1);
+            uint8_t tx_ok = CANTransmit(&sender_assignment[i], 1);
+            // [yaw CAN 发送观测] 只统计 yaw 电机所在发送组的成败
+            if (i == (size_t)dbg_yaw_tx_group)
+            {
+                if (tx_ok)
+                    dbg_yaw_can_tx_cnt++;   // 发送成功(帧已进 mailbox)
+                else
+                    dbg_yaw_can_tx_fail++;  // 发送失败(mailbox 满/bus busy)
+            }
         }
+    }
+}
+
+/**
+ * @brief 设置 PID 冻结保持标志(通信中断保护)
+ *        freeze=1: DJIMotorControl() 跳过三环计算, 直接发送 pid_freeze_out(中断前最后一拍电流码),
+ *                  积分不再累加, 力矩保持不掉力; freeze=0: 恢复正常三环计算.
+ *        解除冻结前建议先 DJIMotorResetPidState() 清积分, 避免残留饱和输出.
+ */
+void DJIMotorSetPidFreeze(DJIMotorInstance *motor, uint8_t freeze)
+{
+    if (motor == NULL)
+        return;
+    motor->pid_freeze = freeze ? 1 : 0;
+}
+
+/**
+ * @brief 复位三环 PID 内部状态(积分 Iout/ITerm、微分历史、上拍输出)
+ *        通信恢复后软回接前调用: 清掉断链期间残留的积分, 使恢复第一拍输出只由当前误差决定,
+ *        消除"恢复瞬间大电流阶跃"造成的超调.
+ */
+void DJIMotorResetPidState(DJIMotorInstance *motor)
+{
+    if (motor == NULL)
+        return;
+
+    PIDInstance *pids[3];
+    pids[0] = &motor->motor_controller.angle_PID;
+    pids[1] = &motor->motor_controller.speed_PID;
+    pids[2] = &motor->motor_controller.current_PID;
+
+    for (uint8_t i = 0; i < 3; i++)
+    {
+        pids[i]->Iout = 0.0f;
+        pids[i]->ITerm = 0.0f;
+        pids[i]->Last_ITerm = 0.0f;
+        pids[i]->Last_Err = 0.0f;
+        pids[i]->Last_Output = 0.0f;
+        pids[i]->Last_Dout = 0.0f;
+        pids[i]->Output = 0.0f;
+        pids[i]->Pout = 0.0f;
+        pids[i]->Dout = 0.0f;
     }
 }

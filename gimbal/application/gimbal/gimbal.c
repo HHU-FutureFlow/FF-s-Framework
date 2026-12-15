@@ -32,8 +32,8 @@
  *   受 GM6020 +-16384 限幅保护(dji_motor.c)。若 K 符号错误, 表现为
  *   重力方向抖动/低头加剧, 须立即将 K 置 0 并复核拟合符号与角度正方向。
  * ==================================================================== */
-#define PITCH_GRAVITY_K 10000.0f         // 重力补偿等效系数(控制量), 北理纯前馈法标定 K=8000
-#define PITCH_COG_ANGLE_OFFSET -100.0f   // 质心相位偏置 phi(度), 北理纯前馈法标定 offset=-93
+#define PITCH_GRAVITY_K 0.0f         // 重力补偿等效系数(控制量), 北理纯前馈法标定 K=8000
+#define PITCH_COG_ANGLE_OFFSET -120.0f   // 质心相位偏置 phi(度), 北理纯前馈法标定 offset=-93
 
 /* ======================= Pitch 换目标 kick 补偿 ========================
  * 目标角从静止跃迁瞬间, 注入一次短时输出(200), 克服静摩擦/启动粘滞:
@@ -58,12 +58,54 @@
  * gimbal_cmd_send(Gimbal_Ctrl_Cmd_s), 经消息中心透传本任务, 组帧 0x350 发底盘:
  *   yaw_vel(deg/s)  -> 底盘 yaw 速度环前馈(SPEED_FEEDFORWARD);
  *   yaw_acc(rad/s^2) -> 底盘 yaw 电流前馈(CURRENT_FEEDFORWARD, 底盘侧乘 K_ACC_YAW).
- * 方向符号已在 VisionAimSet 消费口取反(VISION_YAW_SIGN), 此处仅做增益透传.
- * K_FF_YAW 初值 1.0(纯透传), 与底盘侧 K_ACC_YAW 一起待实车标定:
- *   小步试探(0.3 -> 0.6 -> 1.0), 确认跟随改善且无振荡后逐级加大;
- *   符号方向错误表现为跟随反向加剧/振荡, 应立即置 0 复核.
+ * 方向符号已在 VisionAimSet 消费口取反(VISION_YAW_SIGN), 此处仅做纯透传.
+ * yaw 速度前馈增益已移至底盘侧(底盘 gimbal.c K_FF_YAW), 云台板不再缩放,
+ *   仅负责把视觉下发的 yaw_vel 原样组帧转发底盘, 由底盘注入速度环前馈.
  * ==================================================================== */
-#define K_FF_YAW 0.0f   // yaw 速度前馈增益(待实车标定)
+
+/* ======================= Pitch 速度+加速度前馈 ========================
+ * 仿 yaw 的双前馈结构, 但消费点不同 —— 这是本任务最容易踩坑的地方:
+ *   yaw : 云台板只做透传(经 0x350 组帧发底盘), 速度环/电流前馈都在底盘侧执行;
+ *   pitch: 云台板本地闭环, 速度前馈直接注入 pitch 速度环(SPEED_FEEDFORWARD),
+ *          加速度前馈乘增益后注入串级末端电流前馈(CURRENT_FEEDFORWARD)。
+ * 数据链路:
+ *   视觉 SP(pitch_vel/pitch_acc, rad/s、rad/s^2)
+ *     -> VisionAimSet 乘 VISION_PITCH_SIGN 写入 Gimbal_Ctrl_Cmd_s
+ *     -> 消息中心透传本任务 -> 本文件每个 200Hz 周期计算注入量。
+ *
+ * 单位约定(必须严格遵守, 不得 rad/deg 混用):
+ *   pitch_vel : rad/s, 注入速度环给定, 必须与速度环反馈同域;
+ *               速度环反馈 other_speed_feedback_ptr = IMU Gyro[0](rad/s)。
+ *               ⚠ 若实车观感"前馈几乎没作用", 先怀疑单位域不符: 若该速度环实际按
+ *               deg/s 整定(反馈为度域), 需把 PITCH_SPEED_FF_VISION_GAIN 改成 57.3f
+ *               (=180/pi) 做 rad->deg 换算, 而不是去加 PID 增益。
+ *   pitch_acc : rad/s^2, 乘 PITCH_FF_ACC_GAIN(控制量/(rad/s^2)) 后成为电流前馈。
+ *
+ * ⚠ 轴一致性疑点(实车前必须确认前馈符号!):
+ *   本工程 pitch 速度环反馈取 Gyro[0], 而 SP 上报视觉的 pitch 角速度取自 Gyro[1];
+ *   即"控制用的速度轴"与"告知视觉的速度轴"不是同一个下标。若二者物理轴不一致,
+ *   速度前馈会以错误轴向注入, 表现为前馈把云台往一边推(而不是削减跟随滞后)。
+ *   首次上电务必: 手动缓慢俯仰, 在 VarScope 同时看 dbg_pitch_speed_loop_fb(反馈轴)
+ *   与 dbg_pitch_ff_v_ref(视觉速度前馈)是否同号同量级; 不同号则把下面
+ *   PITCH_SPEED_FF_VISION_GAIN 取负, 或修正 other_speed_feedback_ptr 的轴选择。
+ *
+ * 门控(v/a 联合, 带滞回):
+ *   加速度与速度相位差 90 度 —— 速度过零处恰是加速度峰值处(反向加速起点/制动终点)。
+ *   若只按速度门控, 会在 v 过零时切断补偿, 正好丢掉最需要加速度前馈的那一段;
+ *   故采用 v/a 并联门控: 任一超"进"阈值即开, 两者同时低于"退"阈值才关。
+ *   关闭时按 PITCH_FF_ACC_DECAY 逐拍衰减到 0(不硬切), 避免电流前馈阶跃激励振荡。
+ *
+ * 安全: 加速度前馈经 PITCH_FF_ACC_MAX 限幅, 再与重力/kick 合成后仍受
+ *   GM6020 +-16384 限幅(dji_motor.c 浮点域限幅)保护。
+ * ==================================================================== */
+#define PITCH_SPEED_FF_VISION_GAIN 1.0f  // 速度前馈增益(rad/s -> rad/s), 首版纯透传=1.0f; 若速度环实为 deg/s 域则改 57.3f
+#define PITCH_FF_ACC_GAIN 4.0f           // 加速度前馈增益(控制量/(rad/s^2))
+#define PITCH_FF_ACC_MAX 8000.0f         // 加速度前馈限幅(控制量), 留出重力/kick 余量, 远低于 16384
+#define PITCH_FF_V_ENTER_THRESH 0.5f     // 速度门控"进"阈值(rad/s, ~28.6deg/s)
+#define PITCH_FF_V_EXIT_THRESH 0.2f      // 速度门控"退"阈值(rad/s, ~11.5deg/s), 滞回防抖
+#define PITCH_FF_ACC_ENTER_THRESH 100.0f // 加速度门控"进"阈值(rad/s^2, 视觉域), 捕捉 v 过零处
+#define PITCH_FF_ACC_EXIT_THRESH 50.0f   // 加速度门控"退"阈值(rad/s^2)
+#define PITCH_FF_ACC_DECAY 0.85f         // 门控关闭后加速度前馈每拍衰减系数(200Hz 下 ~30ms 归零)
 
 #ifndef DEG2RAD
 #define DEG2RAD(deg) ((deg) * DEGREE_2_RAD) // 度 -> 弧度(复用 general_def.h 的 DEGREE_2_RAD)
@@ -90,6 +132,16 @@ static BMI088Instance *bmi088; // 云台IMU
 // 经 pitch_motor 的 current_feedforward_ptr 叠加到串级末端
 static float pitch_gravity_ff = 0.0f;
 
+// ---- pitch 视觉前馈注入量(均由 GimbalTask 每周期重算, 不得残留上一拍值) ----
+// 速度前馈: 注入 pitch 速度环给定(SPEED_FEEDFORWARD), 单位 rad/s, 与速度反馈同域
+static float pitch_speed_ff = 0.0f;
+// 加速度前馈(已乘增益、已门控、已限幅): 单独留存仅用于诊断/合成, 单位 控制量
+static float pitch_acc_ff = 0.0f;
+// 末端电流前馈合成量: 重力 + 换目标 kick + 加速度前馈, 挂到 current_feedforward_ptr
+static float pitch_current_ff = 0.0f;
+// 加速度前馈门控状态: 0=关闭(衰减中), 1=开启(v/a 联合门控, 见宏块注释)
+static uint8_t pitch_ff_acc_gate = 0;
+
 // ---- 换目标 kick 补偿状态(仅 GimbalTask 使用) ----
 static float last_pitch_ref = 0.0f;       // 上一拍 pitch 参考(限幅后)
 static uint16_t pitch_kick_still_cnt = 0; // 连续静止拍数
@@ -103,6 +155,16 @@ volatile float dbg_pitch_gyro = 0.0f;  // pitch 轴角速度(deg/s, 与速度环
 volatile float dbg_pitch_out = 0.0f;   // pitch 串级末端输出(控制量计数, 限幅前)
 volatile float dbg_yaw_angle = 0.0f;   // yaw 相对角(底盘回传 yaw_feedback_recv.yaw_angle, 度)
 volatile float dbg_pitch_ref = 0.0f;   // pitch 参考角(限幅后 gimbal_cmd_recv.pitch, 度)
+// ---- pitch 视觉前馈诊断(VarScope 不支持观察指针/结构体成员, 故逐个桥接) ----
+volatile float dbg_pitch_ff_v_ref = 0.0f;     // 视觉下发的 pitch 速度前馈原值(rad/s, 已含 VISION_PITCH_SIGN)
+volatile float dbg_pitch_speed_ff = 0.0f;     // 实际注入速度环的速度前馈(rad/s, = 增益 * v_ref)
+volatile float dbg_pitch_ff_acc = 0.0f;       // 视觉下发的 pitch 加速度前馈原值(rad/s^2)
+volatile float dbg_pitch_ff_acc_i = 0.0f;     // 实际叠加进 pitch_current_ff 的加速度前馈分量(控制量, 含门控/限幅/衰减)
+volatile float dbg_pitch_ff_acc_ratio = 0.0f; // 加速度前馈门控状态(0=关闭衰减中, 1=开启)
+volatile float dbg_pitch_speed_loop_fb = 0.0f; // 速度环反馈同源值(IMU Gyro[0], rad/s), 用于核对前馈符号/轴一致性
+// yaw 0x350 发送周期计数(200Hz 下应 ~200/s): 与底盘 yaw_can_rx_cnt 对照,
+// 云台 tx_cnt 增长而底盘 rx_cnt 不增长 => 发送侧正常, 问题在总线/接收侧; 两侧都停 => 云台任务被阻塞
+volatile uint32_t dbg_yaw350_tx_cnt = 0;
 
 static float LimitPitchAngle(float pitch_ref)
 {
@@ -127,26 +189,28 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 20.0,
-                .Ki = 3.2,
-                .Kd = 0.8,
+                .Kp = 60.0,
+                .Ki = 30.0,
+                .Kd = 0.0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100,
-                .MaxOut = 500,
+                .MaxOut = 1000,
             },
             .speed_PID = {
-                .Kp = 80,
-                .Ki = 18.0,
+                .Kp = 55.0,
+                .Ki = 75.0,
                 .Kd = 0,   // 0
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 3000,
-                .MaxOut = 20000,
+                .MaxOut = 23000,
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->Pitch,
             // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
             .other_speed_feedback_ptr = (&gimba_IMU_data->Gyro[0]),
-            // 重力补偿前馈注入点: 叠加在串级末端(pitch 未启用电流环, 叠加后即最终下发量)
-            .current_feedforward_ptr = &pitch_gravity_ff,
+            // 速度前馈注入点: 叠加到角度环输出(即速度环给定)之前, 单位须与 Gyro 同域(rad/s)
+            .speed_feedforward_ptr = &pitch_speed_ff,
+            // 末端电流前馈注入点: 重力补偿 + 换目标 kick + 视觉加速度前馈的合成量(见 GimbalTask)
+            .current_feedforward_ptr = &pitch_current_ff,
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
@@ -154,9 +218,9 @@ void GimbalInit()
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = SPEED_LOOP | ANGLE_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
-            // 使能末端前馈通道; 必须与 current_feedforward_ptr 成对设置,
+            // 同时使能速度前馈与末端电流前馈通道; 标志位与两个指针必须成对设置,
             // 只置标志位而不填指针会解引用 NULL 导致硬件错误
-            .feedforward_flag = CURRENT_FEEDFORWARD,
+            .feedforward_flag = CURRENT_AND_SPEED_FEEDFORWARD,
         },
         .motor_type = GM6020,
     };
@@ -211,10 +275,10 @@ void GimbalTask()
     yaw_cmd_send.mode = (uint8_t)gimbal_cmd_recv.gimbal_mode;
     yaw_cmd_send.enable =gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE;
     // yaw 速度/加速度前馈透传: 视觉下发经 cmd 写入 gimbal_cmd_recv, 组帧转发底盘
-    //   yaw_vel(deg/s, 与底盘速度环反馈同域)  乘 K_FF_YAW 增益;
+    //   yaw_vel(deg/s) 纯透传, 增益 K_FF_YAW 已迁移到底盘侧消费点统一缩放;
     //   yaw_acc(rad/s^2) 原样透传, 由底盘侧 K_ACC_YAW 缩放注入电流前馈
     // 非视觉分支(VisionAimSet 已清零)时此处自然为 0, 不产生前馈注入
-    yaw_cmd_send.yaw_vel = K_FF_YAW * gimbal_cmd_recv.yaw_vel;
+    yaw_cmd_send.yaw_vel = gimbal_cmd_recv.yaw_vel;
     yaw_cmd_send.yaw_acc = gimbal_cmd_recv.yaw_acc;
 
     // @todo:现在已不再需要电机反馈,实际上可以始终使用IMU的姿态数据来作为云台的反馈,yaw电机的offset只是用来跟随底盘
@@ -224,6 +288,15 @@ void GimbalTask()
     // 停止
     case GIMBAL_ZERO_FORCE:
         DJIMotorStop(pitch_motor);
+        // 停止态清零全部 pitch 前馈: 速度前馈/加速度前馈/合成电流前馈一并归零,
+        // 避免重新使能瞬间把停止前残留的前馈量注入电机(掉线/急停后尤其重要)
+        pitch_speed_ff = 0.0f;
+        pitch_acc_ff = 0.0f;
+        pitch_current_ff = 0.0f;
+        pitch_ff_acc_gate = 0;
+        dbg_pitch_speed_ff = 0.0f;
+        dbg_pitch_ff_acc_i = 0.0f;
+        dbg_pitch_ff_acc_ratio = 0.0f;
         break;
     // 使用陀螺仪的反馈,底盘根据yaw电机的offset跟随云台或视觉模式采用
     case GIMBAL_GYRO_MODE: // 后续只保留此模式
@@ -245,6 +318,7 @@ void GimbalTask()
     }
 
 
+    dbg_yaw350_tx_cnt++;   // 0x350 发送周期计数(与底盘 yaw_can_rx_cnt 对照定位断点)
     CANCommSend(yaw_can_comm, (uint8_t *)&yaw_cmd_send);
 
     // pitch 重力补偿前馈力矩
@@ -252,7 +326,7 @@ void GimbalTask()
     //   tau_gravity(theta) = m*g*L*cos(theta - phi)
     //   theta 取 IMU 解算的 Pitch(度), phi = PITCH_COG_ANGLE_OFFSET
     //   K、phi 由 MATLAB 标定脚本给出, 初值 0 时该前馈无输出(等效未启用)
-    // 该值经 pitch_motor 的 current_feedforward_ptr 叠加在串级末端,
+    // 该值再与加速度前馈合成为 pitch_current_ff, 经 current_feedforward_ptr 叠加在串级末端,
     // 因 pitch 未启用电流环, 叠加后即为最终下发量(受 GM6020 +-16384 限幅)
     // 重力补偿按反馈角(IMU实测Pitch)计算: 重力矩只取决于真实姿态, 稳态/动态均与
     // 实际重力一致; 曾试目标角方案(切目标瞬间前馈提前到位)但到达目标附近出现过冲回摆,
@@ -282,6 +356,68 @@ void GimbalTask()
         {
             pitch_kick_lock--;
         }
+    }
+
+    // ================== Pitch 视觉速度/加速度前馈(每拍 200Hz 重算) ==================
+    // 说明: 上面重力前馈与换目标 kick 仍按原逻辑写 pitch_gravity_ff(kick 为"只注入一拍",
+    //   临时叠加进 pitch_gravity_ff), 本段在其之后把三者合成为末端电流前馈 pitch_current_ff,
+    //   因此每拍都必须完整重算, 不能沿用上一拍残值。
+    // ZERO_FORCE 已在 switch 分支清零, 此处跳过重算, 保证停止态前馈保持为 0。
+    if (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE)
+    {
+        // 1) 速度前馈: rad/s 直接注入速度环给定(SPEED_FEEDFORWARD),
+        //    增益用于标定"视觉速度 -> 速度环给定"的等效比例, 首版纯透传 1.0f
+        dbg_pitch_ff_v_ref = gimbal_cmd_recv.pitch_vel; // 视觉下发原值(rad/s, 已含 VISION_PITCH_SIGN 变换)
+        pitch_speed_ff = PITCH_SPEED_FF_VISION_GAIN * gimbal_cmd_recv.pitch_vel;
+
+        // 2) 加速度前馈门控(v/a 联合, 带滞回, 见文件头宏块注释):
+        //    速度过零处加速度才是峰值, 只按 v 门控会正好切掉该补偿段, 故 v/a 并联判断
+        {
+            float v_abs = fabsf(gimbal_cmd_recv.pitch_vel);
+            float a_abs = fabsf(gimbal_cmd_recv.pitch_acc);
+
+            if (pitch_ff_acc_gate == 0)
+            {
+                // 进: 速度或加速度任一超过"进"阈值即开启
+                if ((v_abs > PITCH_FF_V_ENTER_THRESH) || (a_abs > PITCH_FF_ACC_ENTER_THRESH))
+                    pitch_ff_acc_gate = 1;
+            }
+            else
+            {
+                // 退: 速度与加速度同时低于"退"阈值才关闭(滞回, 防阈值附近抖动)
+                if ((v_abs < PITCH_FF_V_EXIT_THRESH) && (a_abs < PITCH_FF_ACC_EXIT_THRESH))
+                    pitch_ff_acc_gate = 0;
+            }
+        }
+
+        // 3) 加速度前馈: 开启时按增益换算成控制量并限幅; 关闭时逐拍衰减到 0(不硬切,
+        //    避免电流前馈阶跃激励结构振荡/异响)
+        if (pitch_ff_acc_gate)
+        {
+            pitch_acc_ff = PITCH_FF_ACC_GAIN * gimbal_cmd_recv.pitch_acc;
+            if (pitch_acc_ff > PITCH_FF_ACC_MAX)
+                pitch_acc_ff = PITCH_FF_ACC_MAX;
+            else if (pitch_acc_ff < -PITCH_FF_ACC_MAX)
+                pitch_acc_ff = -PITCH_FF_ACC_MAX;
+        }
+        else
+        {
+            pitch_acc_ff *= PITCH_FF_ACC_DECAY;
+            if (fabsf(pitch_acc_ff) < 1.0f) // 控制量小于 1 无实际意义, 直接吸附到 0 防长期残值
+                pitch_acc_ff = 0.0f;
+        }
+
+        // 4) 末端电流前馈合成: 重力补偿 + 换目标 kick(已在上面写入 pitch_gravity_ff) + 加速度前馈
+        //    pitch_current_ff 挂在 pitch_motor 的 current_feedforward_ptr 上,
+        //    在速度环输出之后叠加, 即 pitch 未启用电流环时的最终下发量
+        pitch_current_ff = pitch_gravity_ff + pitch_acc_ff;
+
+        // 5) VarScope 诊断: 便于分辨"前馈没发下来"还是"发下来但方向/增益不对"
+        dbg_pitch_speed_ff = pitch_speed_ff;                  // rad/s, 实际注入速度环的速度前馈
+        dbg_pitch_ff_acc = gimbal_cmd_recv.pitch_acc;          // rad/s^2, 视觉下发原值
+        dbg_pitch_ff_acc_i = pitch_acc_ff;                     // 控制量, 实际并入 pitch_current_ff 的加速度分量
+        dbg_pitch_ff_acc_ratio = (float)pitch_ff_acc_gate;     // 0/1, 门控状态
+        dbg_pitch_speed_loop_fb = gimba_IMU_data->Gyro[0];     // rad/s, 速度环反馈同源值(核对轴与符号)
     }
 
     // VarScope 标定观测变量赋值
